@@ -28,3 +28,6 @@ captures/
 # Profiling & logs
 *.hprof
 *.log
+
+# Local requirement docs
+需求文档/
