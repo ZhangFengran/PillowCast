@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">枕边声</string>
+    <string name="share_receiver_label">下载到枕边声</string>
+</resources>

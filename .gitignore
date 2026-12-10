@@ -1,0 +1,30 @@
+# Gradle & Android Studio
+.gradle/
+.kotlin/
+build/
+*/build/
+*/*/build/
+local.properties
+*.iml
+.idea/
+.DS_Store
+Thumbs.db
+
+# Keystores & secrets
+*.jks
+*.keystore
+*.p12
+keystore.properties
+
+# Android generated
+captures/
+.externalNativeBuild/
+.cxx/
+*.apk
+*.aab
+*.ap_
+*.dex
+
+# Profiling & logs
+*.hprof
+*.log
