@@ -34,6 +34,9 @@ sealed interface BilibiliLink {
     /** Legacy video series (系列). */
     data class Series(override val rawUrl: String, val mid: Long, val seriesId: Long) : BilibiliLink
 
+    /** UP主 homepage / published videos (`space.bilibili.com/{mid}` or `m.bilibili.com/space/{mid}`). */
+    data class Uploader(override val rawUrl: String, val mid: Long) : BilibiliLink
+
     /** Recognized Bilibili link that this app intentionally does not parse (bangumi, live, ...). */
     data class Unsupported(override val rawUrl: String, val reason: String) : BilibiliLink
 }
@@ -52,6 +55,7 @@ object BilibiliLinkExtractor {
     private val BV_PATH_REGEX = Regex("""/video/(BV[0-9A-Za-z]{10})""")
     private val AV_PATH_REGEX = Regex("""/video/av(\d+)""", RegexOption.IGNORE_CASE)
     private val SPACE_MID_REGEX = Regex("""^/(\d+)""")
+    private val MOBILE_SPACE_MID_REGEX = Regex("""^/space/(\d+)""")
     private val SPACE_LISTS_REGEX = Regex("""/lists/(\d+)""")
     private val LIST_OR_MEDIALIST_MID_REGEX = Regex("""^/(?:medialist/play|list)/(\d+)""")
 
@@ -121,10 +125,10 @@ object BilibiliLinkExtractor {
         }
 
         if (path.startsWith("/medialist/detail/ml") || path.startsWith("/list/ml")) {
-            return BilibiliLink.Unsupported(url, "暂不支持直接解析收藏夹，请分享具体视频或合集链接")
+            return BilibiliLink.Unsupported(url, "暂不支持直接解析收藏夹，请分享具体视频、合集或 UP 主主页链接")
         }
-        if (path.startsWith("/space/")) {
-            return BilibiliLink.Unsupported(url, "暂不支持直接解析 UP 主主页，请分享具体视频或合集链接")
+        MOBILE_SPACE_MID_REGEX.find(path)?.groupValues?.getOrNull(1)?.toLongOrNull()?.let { mid ->
+            return BilibiliLink.Uploader(url, mid)
         }
         if (path.startsWith("/bangumi/") || path.startsWith("/cheese/")) {
             return BilibiliLink.Unsupported(url, "番剧、影视、课程等版权/付费内容暂不支持解析，请分享 UP 主投稿视频")
@@ -152,7 +156,10 @@ object BilibiliLinkExtractor {
                 BilibiliLink.Season(url, mid, listId)
             }
         }
-        return BilibiliLink.Unsupported(url, "暂不支持直接解析 UP 主主页或收藏夹，请分享具体视频或合集链接")
+        if (path.contains("/favlist")) {
+            return BilibiliLink.Unsupported(url, "暂不支持直接解析收藏夹，请分享具体视频、合集或 UP 主主页链接")
+        }
+        return BilibiliLink.Uploader(url, mid)
     }
 
     private fun parseQuery(rawQuery: String?): Map<String, String> {

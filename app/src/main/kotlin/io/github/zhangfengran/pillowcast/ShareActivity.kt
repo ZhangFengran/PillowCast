@@ -77,6 +77,7 @@ class ShareActivity : ComponentActivity() {
                         },
                         onLoadMixForVideo = viewModel::loadMixForVideo,
                         onEnqueueMix = viewModel::enqueueMixEpisodes,
+                        onVerifiedMixCaptured = viewModel::onVerifiedMixCaptured,
                         onPlayOnlineMix = { mix ->
                             viewModel.playOnlineMix(mix) {
                                 startActivity(

@@ -28,6 +28,7 @@ object BilibiliIds {
     private const val SEASON_PREFIX = "bili_season_"
     private const val SERIES_PREFIX = "bili_series_"
     private const val PARTS_PREFIX = "bili_parts_"
+    private const val UPLOADER_PREFIX = "bili_up_"
 
     private val BV_TRACK_REGEX = Regex("""^bili_(BV[0-9A-Za-z]{10})(?:_p(\d+))?$""")
     private val AV_TRACK_REGEX = Regex("""^bili_av(\d+)(?:_p(\d+))?$""", RegexOption.IGNORE_CASE)
@@ -36,6 +37,7 @@ object BilibiliIds {
     private val SEASON_MIX_REGEX = Regex("""^bili_season_(\d+)_(\d+)$""")
     private val SERIES_MIX_REGEX = Regex("""^bili_series_(\d+)_(\d+)$""")
     private val PARTS_MIX_REGEX = Regex("""^bili_parts_(BV[0-9A-Za-z]{10})$""")
+    private val UPLOADER_MIX_REGEX = Regex("""^bili_up_(\d+)$""")
 
     data class TrackKey(
         val bvid: String?,
@@ -47,6 +49,7 @@ object BilibiliIds {
         data class Season(val mid: Long, val seasonId: Long) : MixKey
         data class Series(val mid: Long, val seriesId: Long) : MixKey
         data class MultiPart(val bvid: String) : MixKey
+        data class Uploader(val mid: Long) : MixKey
     }
 
     fun buildTrackId(bvid: String?, aid: Long?, page: Int = 1): String {
@@ -66,6 +69,9 @@ object BilibiliIds {
 
     fun buildMultiPartMixId(bvid: String): String =
         "${PARTS_PREFIX}$bvid"
+
+    fun buildUploaderMixId(mid: Long): String =
+        "${UPLOADER_PREFIX}${mid.coerceAtLeast(0L)}"
 
     fun isBilibiliTrackId(id: String): Boolean = parseTrackId(id) != null
 
@@ -104,8 +110,26 @@ object BilibiliIds {
         PARTS_MIX_REGEX.matchEntire(trimmed)?.let { m ->
             return MixKey.MultiPart(bvid = m.groupValues[1])
         }
+        UPLOADER_MIX_REGEX.matchEntire(trimmed)?.let { m ->
+            val mid = m.groupValues[1].toLongOrNull() ?: return null
+            return MixKey.Uploader(mid = mid)
+        }
         return null
     }
+}
+
+object DouyinIds {
+    private const val USER_PREFIX = "dy_user_"
+
+    fun buildUserMixId(secUid: String): String = "${USER_PREFIX}${secUid.trim()}"
+
+    fun parseUserSecUid(mixId: String): String? {
+        val trimmed = mixId.trim()
+        if (!trimmed.startsWith(USER_PREFIX)) return null
+        return trimmed.removePrefix(USER_PREFIX).takeIf { it.isNotBlank() }
+    }
+
+    fun isUserMixId(mixId: String): Boolean = parseUserSecUid(mixId) != null
 }
 
 /**
@@ -152,6 +176,9 @@ object PlatformLinkDetector {
         return "https://www.douyin.com/video/$trackId"
     }
 
+    fun isCreatorMixId(mixId: String): Boolean =
+        BilibiliIds.parseMixId(mixId) is BilibiliIds.MixKey.Uploader || DouyinIds.isUserMixId(mixId)
+
     fun buildCanonicalCollectionUrl(mixId: String): String {
         return when (val key = BilibiliIds.parseMixId(mixId)) {
             is BilibiliIds.MixKey.Season ->
@@ -160,8 +187,16 @@ object PlatformLinkDetector {
                 "https://space.bilibili.com/${key.mid}/lists/${key.seriesId}?type=series"
             is BilibiliIds.MixKey.MultiPart ->
                 "https://www.bilibili.com/video/${key.bvid}"
-            null ->
-                "https://www.douyin.com/collection/$mixId"
+            is BilibiliIds.MixKey.Uploader ->
+                "https://space.bilibili.com/${key.mid}/video"
+            null -> {
+                val secUid = DouyinIds.parseUserSecUid(mixId)
+                if (secUid != null) {
+                    "https://www.douyin.com/user/$secUid"
+                } else {
+                    "https://www.douyin.com/collection/$mixId"
+                }
+            }
         }
     }
 }

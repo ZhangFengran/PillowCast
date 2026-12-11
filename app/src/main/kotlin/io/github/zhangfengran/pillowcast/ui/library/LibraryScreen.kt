@@ -241,7 +241,7 @@ fun LibraryScreen(
                 onValueChange = { linkInput = it },
                 modifier = Modifier.weight(1f),
                 singleLine = true,
-                placeholder = { Text("粘贴抖音或哔哩哔哩视频 / 合集链接…", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                placeholder = { Text("粘贴抖音 / B站视频、合集或博主主页链接…", maxLines = 1, overflow = TextOverflow.Ellipsis) },
                 trailingIcon = {
                     if (linkInput.isNotEmpty()) {
                         IconButton(onClick = { linkInput = "" }) {

@@ -55,6 +55,9 @@ class LinkExtractorTest {
 
         val user = LinkExtractor.extract("https://www.douyin.com/user/MS4wLjABAAAA_test_uid")
         assertEquals("MS4wLjABAAAA_test_uid", (user as ParsedLink.UserLink).secUid)
+
+        val shareUser = LinkExtractor.extract("https://www.iesdouyin.com/share/user/MS4wLjABAAAA_mobile_uid?from=share")
+        assertEquals("MS4wLjABAAAA_mobile_uid", (shareUser as ParsedLink.UserLink).secUid)
     }
 
     @Test

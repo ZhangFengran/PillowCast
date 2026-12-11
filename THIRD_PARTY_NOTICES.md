@@ -14,6 +14,7 @@
 | Kotlin Standard Library / Coroutines / Serialization | Apache-2.0 | Language runtime, async streams, JSON serialization |
 | OkHttp / MockWebServer | Apache-2.0 | HTTP networking, redirect resolution, and parser tests |
 | Coil 3 (Compose + OkHttp) | Apache-2.0 | Asynchronous cover image loading |
+| ZXing Core | Apache-2.0 | QR code generation for optional Bilibili login |
 | JUnit 4 | EPL-1.0 | Unit testing (test scope only) |
 
 ## Architectural & Concept References

@@ -81,6 +81,17 @@ data class DouyinAccountProfile(
     val savedAtMs: Long = 0L,
 )
 
+data class BilibiliAccountProfile(
+    val isLoggedIn: Boolean = false,
+    val userId: Long = 0L,
+    val nickname: String = "",
+    val avatarUrl: String? = null,
+    val hasRefreshToken: Boolean = false,
+    val savedAtMs: Long = 0L,
+    val lastRefreshedAtMs: Long = 0L,
+    val lastValidatedAtMs: Long = 0L,
+)
+
 data class AudioPlaylist(
     val id: Long = 0L,
     val name: String,

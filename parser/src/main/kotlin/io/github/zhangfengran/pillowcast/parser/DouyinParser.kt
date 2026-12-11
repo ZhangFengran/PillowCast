@@ -43,6 +43,16 @@ class AuthExpiredException(
     message: String = "抖音登录状态已失效，请在设置中重新扫码登录（或退出登录以匿名模式继续使用）",
 ) : ParserException(message)
 
+class VerificationRequiredException(
+    val verifyUrl: String,
+    val mixId: String? = null,
+    val authorName: String? = null,
+    val coverUrl: String? = null,
+    val totalEpisodes: Int? = null,
+    val userAgent: String? = null,
+    message: String = "抖音要求完成人机验证后继续加载",
+) : ParserException(message)
+
 class NetworkParseException(
     message: String = "网络请求失败，请检查网络连接后重试",
     cause: Throwable? = null,

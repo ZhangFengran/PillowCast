@@ -21,7 +21,7 @@ object LinkExtractor {
     private val VIDEO_PATH_REGEX = Regex("""/(?:share/)?video/(\d+)""")
     private val NOTE_PATH_REGEX = Regex("""/(?:share/)?(?:note|slides)/(\d+)""")
     private val COLLECTION_PATH_REGEX = Regex("""/(?:collection|share/mix/detail)/(\d+)""")
-    private val USER_PATH_REGEX = Regex("""/user/([^/?#]+)""")
+    private val USER_PATH_REGEX = Regex("""/(?:share/)?user/([^/?#]+)""")
     private val MODAL_ID_REGEX = Regex("""(?:^|&)modal_id=(\d+)""")
     private val MIX_QUERY_ID_REGEX = Regex("""(?:^|&)(?:mix_id|collection_id)=(\d+)""")
 

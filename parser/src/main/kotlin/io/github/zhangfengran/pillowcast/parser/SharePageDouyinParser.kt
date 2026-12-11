@@ -63,7 +63,7 @@ class SharePageDouyinParser(
             is ParsedLink.VideoLink -> ParseResult.SingleVideo(parseVideoInternal(resolved.awemeId, isNote = false, discoverAuthorMix = true))
             is ParsedLink.NoteLink -> ParseResult.SingleVideo(parseVideoInternal(resolved.awemeId, isNote = true, discoverAuthorMix = true))
             is ParsedLink.CollectionLink -> ParseResult.Mix(parseMix(resolved.mixId, onMixProgress))
-            is ParsedLink.UserLink -> throw UnsupportedLinkException("暂不支持直接解析作者主页，请分享具体视频或合集链接")
+            is ParsedLink.UserLink -> ParseResult.Mix(parseMix(DouyinIds.buildUserMixId(resolved.secUid), onMixProgress))
             is ParsedLink.ShortLink -> throw InvalidLinkException("短链接重定向后仍无法识别作品或合集 ID")
         }
     }
@@ -147,6 +147,9 @@ class SharePageDouyinParser(
         mixId: String,
         onProgress: (loadedCount: Int, totalCount: Int?) -> Unit,
     ): ParsedMix = withContext(Dispatchers.IO) {
+        DouyinIds.parseUserSecUid(mixId)?.let { secUid ->
+            return@withContext parseUserPosts(mixId = mixId, secUid = secUid, onProgress = onProgress)
+        }
         val base = shareBaseUrl.trimEnd('/')
         val referer = "$base/share/mix/detail/$mixId/"
         val loginCookie = authCookieProvider?.invoke()?.takeIf { it.isNotBlank() }
@@ -232,6 +235,111 @@ class SharePageDouyinParser(
             coverUrl = coverUrl,
             totalEpisodes = totalEpisodes,
             rawEpisodes = allEpisodes,
+        )
+    }
+
+    private suspend fun parseUserPosts(
+        mixId: String,
+        secUid: String,
+        onProgress: (loadedCount: Int, totalCount: Int?) -> Unit,
+    ): ParsedMix {
+        val base = shareBaseUrl.trimEnd('/')
+        val referer = "$base/share/user/$secUid"
+        val loginCookie = authCookieProvider?.invoke()?.takeIf { it.isNotBlank() }
+
+        if (loginCookie == null) {
+            runCatching { fetchText(referer) }
+        }
+
+        val profile = runCatching {
+            val profileBody = fetchText(
+                url = "$base/web/api/v2/user/info/?sec_uid=$secUid",
+                referer = referer,
+                authCookie = loginCookie,
+            )
+            AwemeJsonParser.parseUserProfileInfo(profileBody, fallbackSecUid = secUid)
+        }.getOrNull()
+
+        var authorName = profile?.nickname
+        var coverUrl = profile?.avatarUrl
+        val totalEpisodes = profile?.awemeCount
+        if (totalEpisodes != null && totalEpisodes > 0) {
+            onProgress(0, totalEpisodes)
+        }
+
+        val allEpisodes = mutableListOf<ParsedVideo>()
+        val seenIds = HashSet<String>()
+        var cursor = 0L
+        var pageIndex = 0
+
+        while (pageIndex < MAX_CREATOR_PAGES) {
+            if (pageIndex > 0 && pageDelayRangeMs.last > 0L) {
+                delay(Random.nextLong(pageDelayRangeMs.first, pageDelayRangeMs.last + 1))
+            }
+            val apiUrl = "$base/aweme/v1/aweme/post/?sec_user_id=$secUid&count=20&max_cursor=$cursor&aid=1128"
+            val body = runCatching {
+                if (loginCookie != null) {
+                    authRequestMutex.withLock { fetchText(apiUrl, referer = referer, authCookie = loginCookie) }
+                } else {
+                    fetchText(apiUrl, referer = referer)
+                }
+            }.getOrNull().orEmpty()
+            if (body.isBlank()) break
+
+            val page = AwemeJsonParser.parseUserPostPage(
+                rawJson = body,
+                mixId = mixId,
+                fallbackAuthor = authorName,
+                fallbackCover = coverUrl,
+            ) ?: break
+            if (authorName == null) authorName = page.author
+            if (coverUrl == null) coverUrl = page.coverUrl
+
+            var added = 0
+            page.episodes.forEach { ep ->
+                if (seenIds.add(ep.awemeId)) {
+                    allEpisodes.add(ep)
+                    added++
+                }
+            }
+            onProgress(allEpisodes.size, totalEpisodes)
+
+            if (!page.hasMore || page.nextCursor <= 0L || page.nextCursor == cursor || added == 0) {
+                break
+            }
+            cursor = page.nextCursor
+            pageIndex++
+        }
+
+        if (allEpisodes.isEmpty()) {
+            throw VideoUnavailableException("博主作品直连接口需浏览器签名，正在切换至内置浏览器模式")
+        }
+
+        val resolvedAuthor = authorName?.ifBlank { null } ?: allEpisodes.first().author
+        val resolvedName = "${resolvedAuthor}的作品"
+        val resolvedCover = coverUrl ?: allEpisodes.first().coverUrl
+        val finalTotal = maxOf(totalEpisodes ?: 0, allEpisodes.size)
+
+        val normalized = allEpisodes.mapIndexed { idx, ep ->
+            ep.copy(
+                author = resolvedAuthor,
+                mixInfo = MixSummary(
+                    mixId = mixId,
+                    name = resolvedName,
+                    currentEpisode = idx + 1,
+                    totalEpisodes = finalTotal,
+                    coverUrl = resolvedCover,
+                ),
+            )
+        }
+
+        return ParsedMix(
+            mixId = mixId,
+            name = resolvedName,
+            author = resolvedAuthor,
+            coverUrl = resolvedCover,
+            totalEpisodes = finalTotal,
+            episodes = normalized,
         )
     }
 
@@ -410,6 +518,7 @@ class SharePageDouyinParser(
         const val MOBILE_USER_AGENT =
             "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"
         private const val MAX_MIX_PAGES = 60
+        private const val MAX_CREATOR_PAGES = 20
     }
 }
 
@@ -548,7 +657,7 @@ class CompositeDouyinParser(
             is ParsedLink.VideoLink -> ParseResult.SingleVideo(parseVideoWithOptionalMix(resolved.awemeId, isNote = false, discoverAuthorMix = true))
             is ParsedLink.NoteLink -> ParseResult.SingleVideo(parseVideoWithOptionalMix(resolved.awemeId, isNote = true, discoverAuthorMix = true))
             is ParsedLink.CollectionLink -> ParseResult.Mix(parseMix(resolved.mixId, onMixProgress))
-            is ParsedLink.UserLink -> throw UnsupportedLinkException("暂不支持直接解析作者主页，请分享具体视频或合集链接")
+            is ParsedLink.UserLink -> ParseResult.Mix(parseMix(DouyinIds.buildUserMixId(resolved.secUid), onMixProgress))
             is ParsedLink.ShortLink -> throw InvalidLinkException("短链接重定向后仍无法识别作品 ID")
         }
     }

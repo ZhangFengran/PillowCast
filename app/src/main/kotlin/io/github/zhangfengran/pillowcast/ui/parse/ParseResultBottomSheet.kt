@@ -10,6 +10,17 @@
 
 package io.github.zhangfengran.pillowcast.ui.parse
 
+import android.annotation.SuppressLint
+import android.graphics.Bitmap
+import android.os.Handler
+import android.os.Looper
+import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -54,6 +65,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -66,11 +78,17 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import coil3.compose.AsyncImage
 import io.github.zhangfengran.pillowcast.core.model.DownloadStatus
+import io.github.zhangfengran.pillowcast.core.model.MixSummary
 import io.github.zhangfengran.pillowcast.core.model.ParsedMix
 import io.github.zhangfengran.pillowcast.core.model.ParsedVideo
 import io.github.zhangfengran.pillowcast.core.model.Track
+import io.github.zhangfengran.pillowcast.parser.AwemeJsonParser
+import io.github.zhangfengran.pillowcast.parser.PlatformLinkDetector
 import io.github.zhangfengran.pillowcast.ui.common.Formatters
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -88,6 +106,7 @@ fun ParseResultBottomSheet(
     onLoadMixForVideo: (ParsedVideo, String) -> Unit,
     onEnqueueMix: (ParsedMix, List<ParsedVideo>) -> Unit,
     onPlayOnlineMix: (ParsedMix) -> Unit,
+    onVerifiedMixCaptured: (String, ParsedMix) -> Unit = { _, _ -> },
     onPlayNow: (Track) -> Unit,
     onOpenDownloads: () -> Unit = {},
 ) {
@@ -367,6 +386,40 @@ fun ParseResultBottomSheet(
                     }
                 }
 
+                is ParseSheetUiState.VerificationRequired -> {
+                    VerificationRequiredDialog(
+                        state = state,
+                        onDismiss = onDismiss,
+                        onMixCaptured = { mix -> onVerifiedMixCaptured(state.rawInput, mix) },
+                        onFallbackRetry = { onRetry(state.rawInput) },
+                    )
+                    // Keep lightweight fallback content in the underlying sheet
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Text(
+                            "需要完成平台人机验证",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            state.message,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            OutlinedButton(onClick = onDismiss, modifier = Modifier.weight(1f)) { Text("取消") }
+                            Button(onClick = { onRetry(state.rawInput) }, modifier = Modifier.weight(1.3f)) {
+                                Text("已完成验证，继续")
+                            }
+                        }
+                    }
+                }
+
                 is ParseSheetUiState.Error -> {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(
@@ -414,6 +467,404 @@ fun ParseResultBottomSheet(
         )
     }
 }
+
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+private fun VerificationRequiredDialog(
+    state: ParseSheetUiState.VerificationRequired,
+    onDismiss: () -> Unit,
+    onMixCaptured: (ParsedMix) -> Unit,
+    onFallbackRetry: () -> Unit,
+) {
+    val mainHandler = remember { Handler(Looper.getMainLooper()) }
+    val capturedMap = remember(state.verifyUrl) { linkedMapOf<String, ParsedVideo>() }
+    var capturedCount by remember(state.verifyUrl) { mutableStateOf(0) }
+    var detectedAuthor by remember(state.verifyUrl) { mutableStateOf(state.authorName) }
+    var detectedCover by remember(state.verifyUrl) { mutableStateOf(state.coverUrl) }
+    var pageHint by remember(state.verifyUrl) { mutableStateOf("正在加载验证页面，请完成滑块验证…") }
+    var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    var submitted by remember(state.verifyUrl) { mutableStateOf(false) }
+
+    // Periodically re-check DOM/SSR while user is verifying or scrolling so the captured count updates live
+    LaunchedEffect(state.verifyUrl) {
+        while (!submitted) {
+            kotlinx.coroutines.delay(2_000L)
+            webViewRef?.evaluateJavascript(VERIFY_DOM_SCRAPE_SCRIPT, null)
+        }
+    }
+
+    val resolvedMixId = state.mixId ?: "dy_verified_${System.currentTimeMillis()}"
+
+    fun ingestPayload(sourceUrl: String, body: String, isDomFallback: Boolean) {
+        if (body.isBlank() || body.length < 30) return
+        val rawPage = AwemeJsonParser.parseUserPostPage(
+            rawJson = body,
+            mixId = resolvedMixId,
+            fallbackAuthor = detectedAuthor,
+            fallbackCover = detectedCover,
+        ) ?: return
+        val episodes = if (isDomFallback) {
+            rawPage.episodes.map { it.copy(videoUrl = null, audioOnlyUrl = null, fallbackMusicUrl = null) }
+        } else {
+            rawPage.episodes
+        }
+        if (episodes.isEmpty()) return
+
+        var added = 0
+        synchronized(capturedMap) {
+            episodes.forEach { ep ->
+                val existing = capturedMap[ep.awemeId]
+                // Prefer real XHR payload (which has real duration/stream URL) over DOM fallback stub
+                if (existing == null || (!isDomFallback && existing.videoUrl.isNullOrBlank())) {
+                    capturedMap[ep.awemeId] = ep
+                    if (existing == null) added++
+                }
+            }
+        }
+        val newTotal = synchronized(capturedMap) { capturedMap.size }
+        mainHandler.post {
+            if (detectedAuthor.isNullOrBlank() && !rawPage.author.isNullOrBlank() && rawPage.author != "抖音博主") {
+                detectedAuthor = rawPage.author
+            }
+            if (detectedCover.isNullOrBlank() && !rawPage.coverUrl.isNullOrBlank()) {
+                detectedCover = rawPage.coverUrl
+            }
+            capturedCount = newTotal
+            if (newTotal > 0) {
+                pageHint = "已识别到 $newTotal 个作品（向下滑动可继续加载更多），点下方按钮直接导入"
+            }
+        }
+    }
+
+    fun buildAndSubmitCapturedMix(): Boolean {
+        val list = synchronized(capturedMap) { capturedMap.values.toList() }
+        if (list.isEmpty()) return false
+        val author = detectedAuthor?.ifBlank { null }
+            ?: list.firstOrNull()?.author?.takeIf { it.isNotBlank() && it != "未知作者" }
+            ?: "抖音博主"
+        val mixName = "${author}的作品"
+        val cover = detectedCover ?: list.firstOrNull()?.coverUrl
+        val total = maxOf(state.totalEpisodes ?: 0, list.size)
+        val normalized = list.mapIndexed { idx, ep ->
+            ep.copy(
+                author = author,
+                mixInfo = MixSummary(
+                    mixId = resolvedMixId,
+                    name = mixName,
+                    currentEpisode = idx + 1,
+                    totalEpisodes = total,
+                    coverUrl = cover,
+                ),
+            )
+        }
+        submitted = true
+        runCatching { CookieManager.getInstance().flush() }
+        onMixCaptured(
+            ParsedMix(
+                mixId = resolvedMixId,
+                name = mixName,
+                author = author,
+                coverUrl = cover,
+                totalEpisodes = total,
+                episodes = normalized,
+            ),
+        )
+        return true
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Surface(
+            shape = RoundedCornerShape(18.dp),
+            color = MaterialTheme.colorScheme.surfaceContainer,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    text = if (!detectedAuthor.isNullOrBlank()) {
+                        "验证并导入「${detectedAuthor}」作品"
+                    } else {
+                        "完成验证并导入作品"
+                    },
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    text = pageHint,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (capturedCount > 0) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+
+                AndroidView(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(440.dp)
+                        .clip(RoundedCornerShape(12.dp)),
+                    factory = { ctx ->
+                        WebView(ctx).apply {
+                            webViewRef = this
+                            val cm = CookieManager.getInstance()
+                            cm.setAcceptCookie(true)
+                            cm.setAcceptThirdPartyCookies(this, true)
+                            settings.apply {
+                                javaScriptEnabled = true
+                                domStorageEnabled = true
+                                loadsImagesAutomatically = true
+                                blockNetworkImage = false
+                                mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                                useWideViewPort = true
+                                loadWithOverviewMode = true
+                                if (!state.userAgent.isNullOrBlank()) {
+                                    userAgentString = state.userAgent
+                                }
+                            }
+
+                            val bridge = object {
+                                @JavascriptInterface
+                                fun onApiPayload(url: String, body: String) {
+                                    val lower = url.lowercase()
+                                    if (lower.contains("aweme/post") || body.contains("\"aweme_list\"") || body.contains("\"item_list\"")) {
+                                        ingestPayload(url, body, isDomFallback = false)
+                                    }
+                                }
+
+                                @JavascriptInterface
+                                fun onDomPayload(body: String) {
+                                    ingestPayload("/verify/dom_fallback", body, isDomFallback = true)
+                                }
+                            }
+                            addJavascriptInterface(bridge, VERIFY_BRIDGE_NAME)
+
+                            webChromeClient = WebChromeClient()
+                            webViewClient = object : WebViewClient() {
+                                override fun shouldOverrideUrlLoading(
+                                    view: WebView?,
+                                    request: WebResourceRequest?,
+                                ): Boolean {
+                                    val scheme = request?.url?.scheme?.lowercase().orEmpty()
+                                    return scheme != "http" && scheme != "https"
+                                }
+
+                                override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                                    super.onPageStarted(view, url, favicon)
+                                    view?.evaluateJavascript(VERIFY_HOOK_SCRIPT, null)
+                                }
+
+                                override fun onPageFinished(view: WebView?, url: String?) {
+                                    super.onPageFinished(view, url)
+                                    CookieManager.getInstance().flush()
+                                    view?.evaluateJavascript(VERIFY_HOOK_SCRIPT, null)
+                                    val title = view?.title.orEmpty()
+                                    if (capturedCount == 0) {
+                                        if (title.contains("验证") || title.contains("Captcha", ignoreCase = true)) {
+                                            pageHint = "请完成滑块验证，待下方出现博主作品后即可直接导入"
+                                        } else {
+                                            pageHint = "页面已加载，正在识别作品列表（可下滑加载更多）…"
+                                        }
+                                    }
+                                    // Probe DOM + _ROUTER_DATA after SPA renders
+                                    listOf(1200L, 3200L, 6000L).forEach { delayMs ->
+                                        mainHandler.postDelayed({
+                                            if (!submitted) {
+                                                view?.evaluateJavascript(VERIFY_DOM_SCRAPE_SCRIPT, null)
+                                            }
+                                        }, delayMs)
+                                    }
+                                }
+                            }
+                            loadUrl(state.verifyUrl)
+                        }
+                    },
+                    onRelease = { wv ->
+                        runCatching { CookieManager.getInstance().flush() }
+                        wv.stopLoading()
+                        wv.removeJavascriptInterface(VERIFY_BRIDGE_NAME)
+                        wv.loadUrl("about:blank")
+                        wv.destroy()
+                        webViewRef = null
+                    },
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = onDismiss,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text("取消")
+                    }
+                    Button(
+                        onClick = {
+                            if (submitted) return@Button
+                            // Trigger one last live DOM/SSR scrape on the visible WebView, then import directly!
+                            val wv = webViewRef
+                            if (wv != null) {
+                                wv.evaluateJavascript(VERIFY_DOM_SCRAPE_SCRIPT) {
+                                    mainHandler.postDelayed({
+                                        if (!submitted) {
+                                            val ok = buildAndSubmitCapturedMix()
+                                            if (!ok) {
+                                                pageHint = "尚未识别到作品，请确认已滑完验证且页面已显示作品后再点一次"
+                                                // If page left captcha and user explicitly retries, allow fallback retry
+                                                val title = wv.title.orEmpty()
+                                                if (!title.contains("验证") && !title.contains("Captcha", ignoreCase = true)) {
+                                                    runCatching { CookieManager.getInstance().flush() }
+                                                    onFallbackRetry()
+                                                }
+                                            }
+                                        }
+                                    }, 250L)
+                                }
+                            } else if (!buildAndSubmitCapturedMix()) {
+                                onFallbackRetry()
+                            }
+                        },
+                        modifier = Modifier.weight(1.6f),
+                    ) {
+                        Text(
+                            if (capturedCount > 0) {
+                                "导入已识别的 $capturedCount 个作品"
+                            } else {
+                                "导入当前页面作品"
+                            },
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+private const val VERIFY_BRIDGE_NAME = "PillowCastVerifyBridge"
+
+private val VERIFY_HOOK_SCRIPT = """
+    (function() {
+      if (window.__pcVerifyHooked) return;
+      window.__pcVerifyHooked = true;
+      function send(url, txt) {
+        try {
+          if (!txt || txt.length < 30) return;
+          var u = String(url || '');
+          if (u.indexOf('aweme/post') >= 0 || u.indexOf('/aweme/') >= 0 || u.indexOf('/web/api/') >= 0 ||
+              txt.indexOf('"aweme_list"') >= 0 || txt.indexOf('"item_list"') >= 0) {
+            window.$VERIFY_BRIDGE_NAME.onApiPayload(u, txt);
+          }
+        } catch(e) {}
+      }
+      var origOpen = XMLHttpRequest.prototype.open;
+      var origSend = XMLHttpRequest.prototype.send;
+      XMLHttpRequest.prototype.open = function(m, u) { this.__pcU = u; return origOpen.apply(this, arguments); };
+      XMLHttpRequest.prototype.send = function() {
+        this.addEventListener('load', function() {
+          try {
+            var t = (this.responseType === '' || this.responseType === 'text') ? this.responseText :
+                    (this.responseType === 'json' && this.response ? JSON.stringify(this.response) : '');
+            send(this.__pcU || this.responseURL, t);
+          } catch(e) {}
+        });
+        return origSend.apply(this, arguments);
+      };
+      var origFetch = window.fetch;
+      if (origFetch) {
+        window.fetch = function(input) {
+          var u = (typeof input === 'string') ? input : (input && input.url ? input.url : '');
+          return origFetch.apply(this, arguments).then(function(resp) {
+            try { resp.clone().text().then(function(t) { send(resp.url || u, t); }).catch(function(){}); } catch(e) {}
+            return resp;
+          });
+        };
+      }
+    })();
+""".trimIndent()
+
+private val VERIFY_DOM_SCRAPE_SCRIPT = """
+    (function() {
+      try {
+        // 1) Check embedded SSR states (`window._ROUTER_DATA`, `#RENDER_DATA`) first
+        if (window._ROUTER_DATA) {
+          var raw = JSON.stringify(window._ROUTER_DATA);
+          if (raw.indexOf('"aweme_list"') >= 0 || raw.indexOf('"item_list"') >= 0) {
+            window.$VERIFY_BRIDGE_NAME.onApiPayload('/verify/router_data', raw);
+          }
+        }
+        var renderEl = document.getElementById('RENDER_DATA');
+        if (renderEl && renderEl.textContent) {
+          try {
+            var decoded = decodeURIComponent(renderEl.textContent);
+            if (decoded.indexOf('"aweme_list"') >= 0 || decoded.indexOf('"item_list"') >= 0) {
+              window.$VERIFY_BRIDGE_NAME.onApiPayload('/verify/render_data', decoded);
+            }
+          } catch(e) {}
+        }
+        // 2) Scrape rendered video cards from DOM (`a[href*="/video/"]`, `[data-aweme-id]`, etc.)
+        var seen = {};
+        var list = [];
+        function addItem(id, title, cover) {
+          if (!id || seen[id]) return;
+          seen[id] = true;
+          list.push({
+            aweme_id: id,
+            desc: (title || '').replace(/\s+/g, ' ').trim() || ('抖音作品 ' + id),
+            create_time: 0,
+            author: { nickname: '' },
+            video: {
+              duration: 0,
+              cover: cover ? { url_list: [cover] } : null,
+              play_addr: { url_list: ['https://www.douyin.com/video/' + id] }
+            }
+          });
+        }
+        var links = document.querySelectorAll('a[href*="/video/"], a[href*="/note/"], [data-aweme-id], [data-e2e*="user-post-item"]');
+        for (var i = 0; i < links.length; i++) {
+          var el = links[i];
+          var id = el.getAttribute('data-aweme-id') || '';
+          if (!id) {
+            var href = el.getAttribute('href') || (el.querySelector('a') ? (el.querySelector('a').getAttribute('href') || '') : '');
+            var m = href.match(/\/(?:share\/)?(?:video|note)\/(\d{15,22})/);
+            if (m) id = m[1];
+          }
+          if (!id) continue;
+          var img = el.querySelector('img');
+          var alt = img ? (img.getAttribute('alt') || '') : '';
+          var cover = img ? (img.getAttribute('src') || img.getAttribute('data-src') || '') : '';
+          var txt = alt || el.getAttribute('title') || el.innerText || '';
+          addItem(id, txt, cover);
+        }
+        // 3) Fallback: inspect inline script tags for `"aweme_id":"7..."` entries if DOM cards use click handlers instead of <a href>
+        if (list.length === 0) {
+          var scripts = document.querySelectorAll('script');
+          var idRegex = /"aweme_id"\s*:\s*"(\d{15,22})"/g;
+          for (var s = 0; s < scripts.length; s++) {
+            var stxt = scripts[s].textContent || '';
+            if (stxt.indexOf('aweme_id') < 0) continue;
+            var match;
+            while ((match = idRegex.exec(stxt)) !== null) {
+              addItem(match[1], '', '');
+              if (list.length >= 60) break;
+            }
+            if (list.length >= 60) break;
+          }
+        }
+        if (list.length > 0) {
+          var synth = JSON.stringify({ status_code: 0, has_more: 0, max_cursor: 0, aweme_list: list });
+          window.$VERIFY_BRIDGE_NAME.onDomPayload(synth);
+        }
+      } catch (e) {}
+    })();
+""".trimIndent()
 
 @Composable
 private fun MixPickerContent(
@@ -469,15 +920,29 @@ private fun MixPickerContent(
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
+            val isCreator = PlatformLinkDetector.isCreatorMixId(mix.mixId)
+            val unitLabel = if (isCreator) "个作品" else "集"
+            val countText = if (isCreator && mix.totalEpisodes > mix.episodes.size) {
+                "已加载 ${mix.episodes.size} / 共 ${mix.totalEpisodes} $unitLabel"
+            } else {
+                "共 ${mix.episodes.size} $unitLabel"
+            }
             Text(
-                text = "${mix.author} · 共 ${mix.episodes.size} 集 · 预估约 ${Formatters.formatFileSize(mix.estimatedAudioSizeBytes)}",
+                text = "${mix.author} · $countText · 预估约 ${Formatters.formatFileSize(mix.estimatedAudioSizeBytes)}",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+            if (isCreator && mix.totalEpisodes > mix.episodes.size) {
+                Text(
+                    text = "注：匿名访问博主主页受平台接口限制，当前仅拉取最新 ${mix.episodes.size} 个作品；如需完整系列建议直接分享合集链接。",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
             if (downloadedIds.any { id -> mix.episodes.any { it.awemeId == id } }) {
                 val doneCount = mix.episodes.count { it.awemeId in downloadedIds }
                 Text(
-                    text = "已下载 $doneCount 集，剩余 ${remainingEpisodes.size} 集未下载",
+                    text = "已下载 $doneCount $unitLabel，剩余 ${remainingEpisodes.size} $unitLabel 未下载",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.tertiary,
                 )

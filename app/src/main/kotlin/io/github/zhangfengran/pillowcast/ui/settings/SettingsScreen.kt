@@ -58,10 +58,12 @@ import io.github.zhangfengran.pillowcast.update.UpdateCheckResult
 @Composable
 fun SettingsScreen(
     onOpenKeepAliveGuide: () -> Unit,
+    onOpenBilibiliLogin: () -> Unit,
     viewModel: SettingsViewModel = hiltViewModel(),
 ) {
     val context = LocalContext.current
     val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val bilibiliProfile by viewModel.bilibiliProfile.collectAsStateWithLifecycle()
     val storageStats by viewModel.storageStats.collectAsStateWithLifecycle()
     val backupMessage by viewModel.backupMessage.collectAsStateWithLifecycle()
     val checkingAppUpdate by viewModel.checkingAppUpdate.collectAsStateWithLifecycle()
@@ -103,6 +105,23 @@ fun SettingsScreen(
             modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(bottom = 24.dp),
         ) {
+            item { SectionHeader("账号（可选）") }
+            item {
+                val biliSubtitle = if (bilibiliProfile.isLoggedIn) {
+                    val name = bilibiliProfile.nickname.ifBlank { "UID ${bilibiliProfile.userId}" }
+                    val keepAliveHint = if (bilibiliProfile.hasRefreshToken) "自动续期保活中" else "已连接"
+                    "已登录：$name · $keepAliveHint（支持拉取 UP 主全量投稿）"
+                } else {
+                    "未登录 · 登录后可解除 UP 主主页 30 条匿名分页限制（凭证仅硬件加密存于本机）"
+                }
+                SettingRow(
+                    title = "哔哩哔哩账号",
+                    subtitle = biliSubtitle,
+                    onClick = onOpenBilibiliLogin,
+                )
+            }
+
+            item { HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp)) }
             item { SectionHeader("链接与追更") }
             item {
                 SettingSwitchRow(
@@ -625,7 +644,7 @@ fun SettingsScreen(
 
                     • AndroidX Media3 (Apache-2.0)
                     • Jetpack Compose / Room / DataStore / Hilt / WorkManager (Apache-2.0)
-                    • OkHttp & Coil 3 (Apache-2.0)
+                    • OkHttp & Coil 3 & ZXing Core (Apache-2.0)
                     • Douyin_TikTok_Download_API (Apache-2.0)
                     • DouK-Downloader (GPL-3.0)
                     • bilibili-API-collect（哔哩哔哩接口与 WBI 签名规范参考）

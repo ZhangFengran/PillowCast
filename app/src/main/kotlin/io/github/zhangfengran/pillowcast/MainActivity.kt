@@ -51,9 +51,12 @@ import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import dagger.hilt.android.AndroidEntryPoint
+import io.github.zhangfengran.pillowcast.core.datastore.SecureBilibiliCookieStorage
 import io.github.zhangfengran.pillowcast.core.datastore.SettingsRepository
+import io.github.zhangfengran.pillowcast.core.media.auth.BilibiliSessionKeepAliveManager
 import io.github.zhangfengran.pillowcast.core.media.player.PlaybackController
 import io.github.zhangfengran.pillowcast.parser.PlatformLinkDetector
+import io.github.zhangfengran.pillowcast.ui.account.BilibiliLoginScreen
 import io.github.zhangfengran.pillowcast.ui.downloads.DownloadsScreen
 import io.github.zhangfengran.pillowcast.ui.library.CollectionDetailScreen
 import io.github.zhangfengran.pillowcast.ui.library.LibraryScreen
@@ -83,6 +86,12 @@ class MainActivity : ComponentActivity() {
     @Inject
     lateinit var settingsRepository: SettingsRepository
 
+    @Inject
+    lateinit var bilibiliCookieStorage: SecureBilibiliCookieStorage
+
+    @Inject
+    lateinit var bilibiliKeepAliveManager: BilibiliSessionKeepAliveManager
+
     private val detectedClipboardFlow = MutableStateFlow<String?>(null)
     private var lastHandledClipboardUrl: String? = null
 
@@ -97,6 +106,12 @@ class MainActivity : ComponentActivity() {
         )
         requestNotificationPermissionIfNeeded()
         playbackController.restoreLastSessionIfNeeded()
+        lifecycleScope.launch {
+            if (bilibiliCookieStorage.profile.value.isLoggedIn) {
+                bilibiliKeepAliveManager.syncPeriodicKeepAlive(enabled = true)
+                bilibiliKeepAliveManager.ensureSessionFresh(forceCheck = false)
+            }
+        }
 
         setContent {
             PillowCastTheme {
@@ -166,6 +181,7 @@ private fun PillowCastRootScreen(
     var activeCollectionId by rememberSaveable { mutableStateOf<String?>(null) }
     var activePlaylistId by rememberSaveable { mutableStateOf<Long?>(null) }
     var showKeepAliveGuide by rememberSaveable { mutableStateOf(false) }
+    var showBilibiliLogin by rememberSaveable { mutableStateOf(false) }
     var playerExpanded by rememberSaveable { mutableStateOf(false) }
     var showFirstPlayKeepAliveDialog by rememberSaveable { mutableStateOf(false) }
 
@@ -176,9 +192,12 @@ private fun PillowCastRootScreen(
         }
     }
 
-    BackHandler(enabled = playerExpanded || showKeepAliveGuide || activeCollectionId != null || activePlaylistId != null) {
+    BackHandler(
+        enabled = playerExpanded || showKeepAliveGuide || showBilibiliLogin || activeCollectionId != null || activePlaylistId != null,
+    ) {
         when {
             playerExpanded -> playerExpanded = false
+            showBilibiliLogin -> showBilibiliLogin = false
             showKeepAliveGuide -> showKeepAliveGuide = false
             activeCollectionId != null -> activeCollectionId = null
             activePlaylistId != null -> activePlaylistId = null
@@ -190,6 +209,12 @@ private fun PillowCastRootScreen(
             PlayerScreen(
                 onBack = { playerExpanded = false },
                 viewModel = playerViewModel,
+            )
+        }
+
+        showBilibiliLogin -> {
+            BilibiliLoginScreen(
+                onBack = { showBilibiliLogin = false },
             )
         }
 
@@ -287,6 +312,7 @@ private fun PillowCastRootScreen(
                         selectedTab == 1 -> DownloadsScreen()
                         selectedTab == 2 -> SettingsScreen(
                             onOpenKeepAliveGuide = { showKeepAliveGuide = true },
+                            onOpenBilibiliLogin = { showBilibiliLogin = true },
                             viewModel = settingsViewModel,
                         )
                     }
@@ -310,6 +336,7 @@ private fun PillowCastRootScreen(
             },
             onLoadMixForVideo = parseViewModel::loadMixForVideo,
             onEnqueueMix = parseViewModel::enqueueMixEpisodes,
+            onVerifiedMixCaptured = parseViewModel::onVerifiedMixCaptured,
             onPlayOnlineMix = { mix ->
                 parseViewModel.playOnlineMix(mix) { playerExpanded = true }
             },

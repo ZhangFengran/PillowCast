@@ -10,6 +10,7 @@
 
 package io.github.zhangfengran.pillowcast.parser
 
+import io.github.zhangfengran.pillowcast.core.model.ParseResult
 import kotlinx.coroutines.test.runTest
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse
@@ -17,6 +18,7 @@ import okhttp3.mockwebserver.MockWebServer
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 
@@ -154,5 +156,66 @@ class MixParserTest {
         authedParser.parseVideo("12345")
         val recorded = server.takeRequest()
         org.junit.Assert.assertFalse(recorded.getHeader("Cookie").orEmpty().contains("secret_user_cookie"))
+    }
+
+    @Test
+    fun `parses douyin creator profile and paginated user posts`() = runTest {
+        val secUid = "MS4wLjABAAAA_creator_test"
+        // 1) Warm-up share/user page
+        server.enqueue(MockResponse().setResponseCode(200).setBody("<html>ok</html>"))
+        // 2) user/info profile
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """
+                {
+                  "status_code": 0,
+                  "user_info": {
+                    "sec_uid": "$secUid",
+                    "nickname": "深夜说书人",
+                    "aweme_count": 2,
+                    "avatar_larger": { "url_list": ["https://cdn.example.com/avatar.jpg"] }
+                  }
+                }
+                """.trimIndent(),
+            ),
+        )
+        // 3) aweme/post page 1
+        server.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """
+                {
+                  "status_code": 0,
+                  "has_more": 0,
+                  "max_cursor": 0,
+                  "aweme_list": [
+                    {
+                      "aweme_id": "90001",
+                      "desc": "聊斋夜话 第一回",
+                      "create_time": 1710000100,
+                      "author": { "nickname": "深夜说书人" },
+                      "video": { "duration": 600000, "play_addr": { "url_list": ["https://cdn.example.com/playwm/1.mp4"] } }
+                    },
+                    {
+                      "aweme_id": "90002",
+                      "desc": "聊斋夜话 第二回",
+                      "create_time": 1710000200,
+                      "author": { "nickname": "深夜说书人" },
+                      "video": { "duration": 420000, "play_addr": { "url_list": ["https://cdn.example.com/playwm/2.mp4"] } }
+                    }
+                  ]
+                }
+                """.trimIndent(),
+            ),
+        )
+
+        val result = parser.parseInputResult("https://www.douyin.com/user/$secUid")
+        assertTrue(result is ParseResult.Mix)
+        val mix = (result as ParseResult.Mix).mix
+        assertEquals("dy_user_$secUid", mix.mixId)
+        assertEquals("深夜说书人的作品", mix.name)
+        assertEquals("深夜说书人", mix.author)
+        assertEquals("https://cdn.example.com/avatar.jpg", mix.coverUrl)
+        assertEquals(2, mix.episodes.size)
+        assertEquals(listOf("90001", "90002"), mix.episodes.map { it.awemeId })
     }
 }

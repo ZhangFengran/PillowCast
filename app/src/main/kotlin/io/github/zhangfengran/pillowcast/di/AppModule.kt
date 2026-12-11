@@ -15,8 +15,10 @@ import dagger.Module
 import dagger.Provides
 import dagger.hilt.InstallIn
 import dagger.hilt.components.SingletonComponent
+import io.github.zhangfengran.pillowcast.core.datastore.SecureBilibiliCookieStorage
 import io.github.zhangfengran.pillowcast.core.datastore.SecureCookieStorage
 import io.github.zhangfengran.pillowcast.core.datastore.SettingsRepository
+import io.github.zhangfengran.pillowcast.parser.BilibiliAuthManager
 import io.github.zhangfengran.pillowcast.parser.BilibiliParser
 import io.github.zhangfengran.pillowcast.parser.CompositeBilibiliParser
 import io.github.zhangfengran.pillowcast.parser.CompositeDouyinParser
@@ -53,10 +55,16 @@ object AppModule {
 
     @Provides
     @Singleton
+    fun provideBilibiliAuthManager(okHttpClient: OkHttpClient): BilibiliAuthManager =
+        BilibiliAuthManager(okHttpClient)
+
+    @Provides
+    @Singleton
     fun provideDouyinParser(
         okHttpClient: OkHttpClient,
         settingsRepository: SettingsRepository,
         secureCookieStorage: SecureCookieStorage,
+        secureBilibiliCookieStorage: SecureBilibiliCookieStorage,
         webViewDouyinParser: WebViewDouyinParser,
         webViewBilibiliParser: WebViewBilibiliParser,
     ): DouyinParser {
@@ -75,13 +83,20 @@ object AppModule {
             webViewFallbackParser = webViewDouyinParser,
         )
         val bilibiliCookieProvider: () -> String? = {
-            runCatching {
+            val webViewCookies = runCatching {
                 val cm = CookieManager.getInstance()
                 listOf("https://www.bilibili.com", "https://api.bilibili.com", "https://space.bilibili.com")
                     .mapNotNull { cm.getCookie(it) }
                     .joinToString("; ")
-                    .takeIf { it.isNotBlank() }
-            }.getOrNull()
+            }.getOrDefault("")
+            val storedAuthCookies = secureBilibiliCookieStorage.getCookieHeaderSync().orEmpty()
+            val merged = when {
+                storedAuthCookies.isNotBlank() && webViewCookies.isNotBlank() ->
+                    BilibiliAuthManager.mergeCookieHeaders(webViewCookies, storedAuthCookies)
+                storedAuthCookies.isNotBlank() -> storedAuthCookies
+                else -> webViewCookies
+            }
+            merged.takeIf { it.isNotBlank() }
         }
         val primaryBilibiliParser = BilibiliParser(
             httpClient = okHttpClient,

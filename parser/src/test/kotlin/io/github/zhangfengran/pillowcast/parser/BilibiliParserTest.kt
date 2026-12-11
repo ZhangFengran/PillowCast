@@ -615,4 +615,63 @@ class BilibiliParserTest {
         assertEquals("睡前历史系列", previews[0].name)
         assertTrue("BV1sr411c7mS" in previews[0].previewBvids)
     }
+
+    @Test
+    fun `extracts and parses bilibili uploader homepage works list`() = runTest {
+        val spaceLink = BilibiliLinkExtractor.extract("https://space.bilibili.com/179444595/video")
+        assertTrue(spaceLink is BilibiliLink.Uploader)
+        assertEquals(179444595L, (spaceLink as BilibiliLink.Uploader).mid)
+
+        val mobileSpaceLink = BilibiliLinkExtractor.extract("https://m.bilibili.com/space/179444595")
+        assertTrue(mobileSpaceLink is BilibiliLink.Uploader)
+        assertEquals(179444595L, (mobileSpaceLink as BilibiliLink.Uploader).mid)
+
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.path.orEmpty()
+                return when {
+                    path.startsWith("/x/frontend/finger/spi") -> MockResponse().setBody(
+                        """{"code":0,"data":{"b_3":"UP-BUVID3","b_4":"UP-BUVID4"}}""",
+                    )
+                    path.startsWith("/x/web-interface/nav") -> MockResponse().setBody(
+                        """{"code":0,"data":{"wbi_img":{"img_url":"https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png","sub_url":"https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png"}}}""",
+                    )
+                    path.startsWith("/bapis/bilibili.api.ticket.v1.Ticket/GenWebTicket") -> MockResponse().setBody(
+                        """{"code":0,"data":{"ticket":"mock_ticket_value"}}""",
+                    )
+                    path.startsWith("/x/web-interface/card") -> MockResponse().setBody(
+                        """{"code":0,"data":{"archive_count":2,"card":{"mid":"179444595","name":"助眠故事UP","face":"http://i0.hdslb.com/up_avatar.jpg"}}}""",
+                    )
+                    path.startsWith("/x/space/wbi/arc/search") -> MockResponse().setBody(
+                        """
+                        {
+                          "code": 0,
+                          "data": {
+                            "page": { "pn": 1, "ps": 30, "count": 2 },
+                            "list": {
+                              "vlist": [
+                                { "bvid": "BV1u1411c7mA", "aid": 201, "title": "夜话第一期", "author": "助眠故事UP", "pic": "http://i0.hdslb.com/v1.jpg", "length": "12:30", "created": 1710000100 },
+                                { "bvid": "BV1u2411c7mB", "aid": 202, "title": "夜话第二期", "author": "助眠故事UP", "pic": "http://i0.hdslb.com/v2.jpg", "length": "1:05:10", "created": 1710000200 }
+                              ]
+                            }
+                          }
+                        }
+                        """.trimIndent(),
+                    )
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val res = parser.parseInputResult("https://space.bilibili.com/179444595")
+        assertTrue(res is ParseResult.Mix)
+        val mix = (res as ParseResult.Mix).mix
+        assertEquals("bili_up_179444595", mix.mixId)
+        assertEquals("助眠故事UP的投稿", mix.name)
+        assertEquals("助眠故事UP", mix.author)
+        assertEquals("https://i0.hdslb.com/up_avatar.jpg", mix.coverUrl)
+        assertEquals(2, mix.episodes.size)
+        assertEquals(750_000L, mix.episodes[0].durationMs)
+        assertEquals(3_910_000L, mix.episodes[1].durationMs)
+    }
 }

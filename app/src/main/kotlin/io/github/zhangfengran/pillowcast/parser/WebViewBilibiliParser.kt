@@ -16,6 +16,7 @@ import android.graphics.Bitmap
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import android.view.View
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
@@ -72,6 +73,11 @@ class WebViewBilibiliParser @Inject constructor(
             is BilibiliLink.Series -> {
                 val mix = parseMix(BilibiliIds.buildSeriesMixId(link.mid, link.seriesId))
                 val first = mix.episodes.firstOrNull() ?: throw VideoUnavailableException("系列中未找到视频")
+                parseVideo(first.awemeId)
+            }
+            is BilibiliLink.Uploader -> {
+                val mix = parseMix(BilibiliIds.buildUploaderMixId(link.mid))
+                val first = mix.episodes.firstOrNull() ?: throw VideoUnavailableException("该 UP 主暂无投稿视频")
                 parseVideo(first.awemeId)
             }
             is BilibiliLink.Unsupported -> throw UnsupportedLinkException(link.reason)
@@ -217,6 +223,11 @@ class WebViewBilibiliParser @Inject constructor(
                 mid = key.mid,
                 listId = key.seriesId,
                 isSeries = true,
+                onProgress = onProgress,
+            )
+            is BilibiliIds.MixKey.Uploader -> parseUploaderInWebView(
+                mixId = mixId,
+                mid = key.mid,
                 onProgress = onProgress,
             )
             null -> throw InvalidLinkException("无效的哔哩哔哩合集 ID：$mixId")
@@ -470,8 +481,164 @@ class WebViewBilibiliParser @Inject constructor(
         }
     }
 
+    private suspend fun parseUploaderInWebView(
+        mixId: String,
+        mid: Long,
+        onProgress: (loadedCount: Int, totalCount: Int?) -> Unit,
+    ): ParsedMix {
+        // Use mobile space page with genuine Android Chromium WebView UA so Sec-Ch-Ua-Platform matches
+        // and Bilibili's WAF does not reject mismatched desktop UA / Android client hints.
+        val targetUrl = "https://m.bilibili.com/space/$mid"
+        val firstPageDeferred = CompletableDeferred<BilibiliArchiveListPage>()
+        var nextPageDeferred: CompletableDeferred<BilibiliArchiveListPage?>? = null
+        val cardDeferred = CompletableDeferred<BilibiliUploaderCard?>()
+        var webView: WebView? = null
+
+        try {
+            withContext(Dispatchers.Main) {
+                val wv = createConfiguredWebView(useNativeMobileUa = true)
+                wv.measure(
+                    View.MeasureSpec.makeMeasureSpec(412, View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(915, View.MeasureSpec.EXACTLY),
+                )
+                wv.layout(0, 0, 412, 915)
+                webView = wv
+
+                val bridge = object {
+                    @JavascriptInterface
+                    fun onLog(msg: String) {
+                        Log.d(TAG, "[JS Uploader] $msg")
+                    }
+
+                    @JavascriptInterface
+                    fun onUploaderSearchPayload(body: String) {
+                        if (body.isBlank() || body.length < 30) return
+                        runCatching {
+                            val page = BilibiliJsonParser.parseUploaderSearchPage(
+                                rawJson = body,
+                                mixId = mixId,
+                                fallbackAuthor = "UP 主 $mid",
+                                episodeOffset = 0,
+                            )
+                            if (page.episodes.isNotEmpty()) {
+                                if (!firstPageDeferred.isCompleted) {
+                                    firstPageDeferred.complete(page)
+                                } else {
+                                    nextPageDeferred?.let { if (!it.isCompleted) it.complete(page) }
+                                }
+                            }
+                        }
+                    }
+
+                    @JavascriptInterface
+                    fun onUploaderCardPayload(body: String) {
+                        if (cardDeferred.isCompleted) return
+                        cardDeferred.complete(BilibiliJsonParser.parseUploaderCard(body, fallbackMid = mid))
+                    }
+
+                    @JavascriptInterface
+                    fun onListError(err: String) {
+                        Log.d(TAG, "[JS Uploader Error] $err")
+                        nextPageDeferred?.let { if (!it.isCompleted) it.complete(null) }
+                    }
+                }
+
+                wv.addJavascriptInterface(bridge, BRIDGE_NAME)
+                wv.webChromeClient = WebChromeClient()
+                wv.webViewClient = object : WebViewClient() {
+                    override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                        val scheme = request?.url?.scheme?.lowercase().orEmpty()
+                        return scheme != "http" && scheme != "https"
+                    }
+
+                    override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                        super.onPageStarted(view, url, favicon)
+                        view?.evaluateJavascript(UPLOADER_HOOK_SCRIPT, null)
+                    }
+
+                    override fun onPageFinished(view: WebView?, url: String?) {
+                        super.onPageFinished(view, url)
+                        CookieManager.getInstance().flush()
+                        view?.evaluateJavascript(UPLOADER_HOOK_SCRIPT, null)
+                        val cardUrl = "https://api.bilibili.com/x/web-interface/card?mid=$mid"
+                        view?.evaluateJavascript(buildInPageFetchScript(cardUrl, "onUploaderCardPayload"), null)
+                        // Probe multiple times in case Vue/SPA renders lazily on mobile network
+                        listOf(2500L, 5000L, 8500L, 12500L).forEach { delayMs ->
+                            mainHandler.postDelayed({
+                                if (!firstPageDeferred.isCompleted) {
+                                    view?.evaluateJavascript(buildUploaderDomScrapeScript(), null)
+                                }
+                            }, delayMs)
+                        }
+                    }
+                }
+                wv.loadUrl(targetUrl)
+            }
+
+            val firstPage = withTimeoutOrNull(TIMEOUT_MS) { firstPageDeferred.await() }
+                ?: throw VideoUnavailableException("UP 主投稿页面加载超时，请稍后重试")
+
+            val card = withTimeoutOrNull(3_000L) { cardDeferred.await() }
+            val allEpisodes = mutableListOf<ParsedVideo>()
+            val seenIds = HashSet<String>()
+            firstPage.episodes.forEach { if (seenIds.add(it.awemeId)) allEpisodes.add(it) }
+            var totalCount = firstPage.totalCount ?: card?.archiveCount
+            onProgress(allEpisodes.size, totalCount)
+
+            var hasMore = firstPage.hasMore || (totalCount != null && allEpisodes.size < totalCount)
+            var pageNum = 2
+            while (hasMore && pageNum <= 25) {
+                delay(Random.nextLong(1100L, 1700L))
+                val pending = CompletableDeferred<BilibiliArchiveListPage?>()
+                nextPageDeferred = pending
+                val targetPage = pageNum
+                withContext(Dispatchers.Main) {
+                    webView?.evaluateJavascript(buildClickNextPageScript(targetPage), null)
+                }
+                val nextPage = withTimeoutOrNull(9_000L) { pending.await() } ?: break
+                var added = 0
+                nextPage.episodes.forEach { if (seenIds.add(it.awemeId)) { allEpisodes.add(it); added++ } }
+                if (nextPage.totalCount != null) totalCount = nextPage.totalCount
+                onProgress(allEpisodes.size, totalCount)
+                hasMore = added > 0 && (nextPage.hasMore || (totalCount != null && allEpisodes.size < totalCount))
+                pageNum++
+            }
+
+            val resolvedAuthor = card?.name
+                ?: allEpisodes.firstOrNull()?.author?.takeIf { !it.startsWith("UP 主") }
+                ?: "UP 主 $mid"
+            val resolvedName = "${resolvedAuthor}的投稿"
+            val resolvedCover = card?.avatarUrl ?: firstPage.coverUrl ?: allEpisodes.firstOrNull()?.coverUrl
+            val finalTotal = maxOf(totalCount ?: 0, allEpisodes.size)
+
+            val normalized = allEpisodes.mapIndexed { idx, ep ->
+                ep.copy(
+                    author = resolvedAuthor,
+                    mixInfo = MixSummary(
+                        mixId = mixId,
+                        name = resolvedName,
+                        currentEpisode = idx + 1,
+                        totalEpisodes = finalTotal,
+                        coverUrl = resolvedCover,
+                    ),
+                )
+            }
+
+            return ParsedMix(
+                mixId = mixId,
+                name = resolvedName,
+                author = resolvedAuthor,
+                coverUrl = resolvedCover,
+                totalEpisodes = finalTotal,
+                episodes = normalized,
+            )
+        } finally {
+            destroyWebViewSafely(webView)
+        }
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
-    private fun createConfiguredWebView(): WebView {
+    private fun createConfiguredWebView(useNativeMobileUa: Boolean = false): WebView {
         val wv = WebView(context)
         val cm = CookieManager.getInstance()
         cm.setAcceptCookie(true)
@@ -480,7 +647,9 @@ class WebViewBilibiliParser @Inject constructor(
         wv.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
-            userAgentString = BilibiliJsonParser.DESKTOP_USER_AGENT
+            if (!useNativeMobileUa) {
+                userAgentString = BilibiliJsonParser.DESKTOP_USER_AGENT
+            }
             mediaPlaybackRequiresUserGesture = true
             loadsImagesAutomatically = false
             blockNetworkImage = true
@@ -614,6 +783,108 @@ class WebViewBilibiliParser @Inject constructor(
                     window.$BRIDGE_NAME.onPlayInfoJson(txt);
                   } else if (u.indexOf('/web-interface/view') >= 0 || u.indexOf('/web-interface/wbi/view') >= 0) {
                     window.$BRIDGE_NAME.onViewApiJson(txt);
+                  }
+                } catch (e) {}
+              }
+              var origOpen = XMLHttpRequest.prototype.open;
+              var origSend = XMLHttpRequest.prototype.send;
+              XMLHttpRequest.prototype.open = function(m, u) { this.__pcUrl = u; return origOpen.apply(this, arguments); };
+              XMLHttpRequest.prototype.send = function() {
+                this.addEventListener('load', function() {
+                  try {
+                    var t = (this.responseType === '' || this.responseType === 'text') ? this.responseText :
+                            (this.responseType === 'json' && this.response ? JSON.stringify(this.response) : '');
+                    inspect(this.__pcUrl || this.responseURL, t);
+                  } catch (e) {}
+                });
+                return origSend.apply(this, arguments);
+              };
+              var origFetch = window.fetch;
+              if (origFetch) {
+                window.fetch = function(input) {
+                  var u = (typeof input === 'string') ? input : (input && input.url ? input.url : '');
+                  return origFetch.apply(this, arguments).then(function(resp) {
+                    try { resp.clone().text().then(function(t) { inspect(resp.url || u, t); }).catch(function(){}); } catch(e) {}
+                    return resp;
+                  });
+                };
+              }
+            })();
+        """.trimIndent()
+
+        private fun buildUploaderDomScrapeScript(): String = """
+            (function() {
+              try {
+                var anchors = document.querySelectorAll('a[href*="/video/BV"]');
+                var seen = {};
+                var vlist = [];
+                for (var i = 0; i < anchors.length; i++) {
+                  var a = anchors[i];
+                  var href = a.getAttribute('href') || '';
+                  var m = href.match(/(BV[0-9A-Za-z]{10})/);
+                  if (!m || seen[m[1]]) continue;
+                  var title = (a.getAttribute('title') || a.textContent || '').trim();
+                  if (!title || title.length < 2) continue;
+                  seen[m[1]] = true;
+                  vlist.push({ bvid: m[1], aid: 0, title: title, pic: '', length: '00:00', created: 0 });
+                }
+                if (vlist.length > 0) {
+                  var synth = JSON.stringify({
+                    code: 0,
+                    data: {
+                      page: { pn: 1, ps: vlist.length, count: vlist.length },
+                      list: { vlist: vlist }
+                    }
+                  });
+                  window.$BRIDGE_NAME.onUploaderSearchPayload(synth);
+                }
+              } catch (e) {}
+            })();
+        """.trimIndent()
+
+        private fun buildClickNextPageScript(targetPage: Int): String = """
+            (function() {
+              try {
+                window.scrollTo(0, document.body.scrollHeight);
+                var candidates = document.querySelectorAll('button, a, li');
+                var nextBtn = null;
+                var pageNumBtn = null;
+                for (var i = 0; i < candidates.length; i++) {
+                  var el = candidates[i];
+                  var txt = (el.textContent || '').replace(/\s+/g, '').trim();
+                  var cls = String(el.className || '');
+                  var isDisabled = !!el.disabled || el.getAttribute('aria-disabled') === 'true' ||
+                    cls.indexOf('disabled') >= 0;
+                  if (isDisabled) continue;
+                  if (txt === '下一页' || txt.indexOf('加载更多') >= 0 || cls.indexOf('be-pager-next') >= 0) {
+                    nextBtn = el;
+                  } else if (txt === '$targetPage' && (cls.indexOf('vui_pagenation') >= 0 || cls.indexOf('be-pager-item') >= 0 || el.tagName === 'BUTTON')) {
+                    pageNumBtn = el;
+                  }
+                }
+                var target = nextBtn || pageNumBtn;
+                if (target) {
+                  if (target.scrollIntoView) target.scrollIntoView({ block: 'center' });
+                  target.click();
+                  return;
+                }
+                window.$BRIDGE_NAME.onListError('no_next_btn_' + $targetPage);
+              } catch (e) {
+                window.$BRIDGE_NAME.onListError(String(e));
+              }
+            })();
+        """.trimIndent()
+
+        private val UPLOADER_HOOK_SCRIPT = """
+            (function() {
+              if (window.__pcBiliUpHooked) return;
+              window.__pcBiliUpHooked = true;
+              function inspect(url, txt) {
+                try {
+                  if (!txt || txt.length < 30) return;
+                  var u = String(url || '');
+                  if (u.indexOf('/arc/search') >= 0) {
+                    window.$BRIDGE_NAME.onUploaderSearchPayload(txt);
                   }
                 } catch (e) {}
               }

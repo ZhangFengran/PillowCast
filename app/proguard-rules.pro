@@ -9,6 +9,7 @@
 
 # Keep WorkManager workers & Hilt EntryPoints
 -keep class io.github.zhangfengran.pillowcast.core.media.update.CollectionUpdateWorker { *; }
+-keep class io.github.zhangfengran.pillowcast.core.media.auth.BilibiliSessionKeepAliveWorker { *; }
 -keep @dagger.hilt.EntryPoint interface * { *; }
 
 # Keep Kotlinx Serialization models & generated serializers

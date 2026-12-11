@@ -16,12 +16,14 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
+import io.github.zhangfengran.pillowcast.core.datastore.SecureBilibiliCookieStorage
 import io.github.zhangfengran.pillowcast.core.datastore.SettingsRepository
 import io.github.zhangfengran.pillowcast.core.media.backup.LibraryBackupManager
 import io.github.zhangfengran.pillowcast.core.media.backup.StorageStats
 import io.github.zhangfengran.pillowcast.core.media.cache.OnlineAudioCacheManager
 import io.github.zhangfengran.pillowcast.core.media.update.CollectionUpdateManager
 import io.github.zhangfengran.pillowcast.core.model.AppSettings
+import io.github.zhangfengran.pillowcast.core.model.BilibiliAccountProfile
 import io.github.zhangfengran.pillowcast.core.model.StorageLocation
 import io.github.zhangfengran.pillowcast.update.AppUpdateChecker
 import io.github.zhangfengran.pillowcast.update.UpdateCheckResult
@@ -39,11 +41,14 @@ import javax.inject.Inject
 class SettingsViewModel @Inject constructor(
     @param:ApplicationContext private val context: Context,
     private val settingsRepository: SettingsRepository,
+    private val bilibiliCookieStorage: SecureBilibiliCookieStorage,
     private val onlineCacheManager: OnlineAudioCacheManager,
     private val libraryBackupManager: LibraryBackupManager,
     private val collectionUpdateManager: CollectionUpdateManager,
     private val appUpdateChecker: AppUpdateChecker,
 ) : ViewModel() {
+
+    val bilibiliProfile: StateFlow<BilibiliAccountProfile> = bilibiliCookieStorage.profile
 
     val settings: StateFlow<AppSettings> = settingsRepository.settings.stateIn(
         scope = viewModelScope,

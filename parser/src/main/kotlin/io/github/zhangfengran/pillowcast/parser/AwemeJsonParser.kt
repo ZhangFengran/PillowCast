@@ -23,6 +23,13 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.longOrNull
 
+data class DouyinUserProfile(
+    val secUid: String,
+    val nickname: String,
+    val avatarUrl: String?,
+    val awemeCount: Int?,
+)
+
 data class MixPagePayload(
     val mixId: String,
     val mixName: String?,
@@ -116,6 +123,7 @@ object AwemeJsonParser {
         fallbackAwemeId: String = "",
         isNoteHint: Boolean = false,
         requestHeaders: Map<String, String> = defaultRequestHeaders(),
+        allowMissingMediaUrl: Boolean = false,
     ): ParsedVideo {
         val awemeId = item.stringField("aweme_id")?.ifBlank { null }
             ?: fallbackAwemeId.ifBlank { "unknown_${System.currentTimeMillis()}" }
@@ -154,7 +162,7 @@ object AwemeJsonParser {
         // Priority 3: Fallback background music
         val fallbackMusicUrl = musicObj?.get("play_url")?.asObjectOrNull()?.firstUrl()
 
-        if (audioOnlyUrl.isNullOrBlank() && videoUrl.isNullOrBlank() && fallbackMusicUrl.isNullOrBlank()) {
+        if (!allowMissingMediaUrl && audioOnlyUrl.isNullOrBlank() && videoUrl.isNullOrBlank() && fallbackMusicUrl.isNullOrBlank()) {
             throw AudioNotFoundException()
         }
 
@@ -265,6 +273,91 @@ object AwemeJsonParser {
             episodes = episodes,
             nextCursor = nextCursor,
             hasMore = hasMore && episodes.isNotEmpty(),
+        )
+    }
+
+    /**
+     * Parses `/web/api/v2/user/info/?sec_uid=...` (anonymous Douyin mobile user profile endpoint).
+     */
+    fun parseUserProfileInfo(rawJson: String, fallbackSecUid: String): DouyinUserProfile? {
+        val root = runCatching { defaultJson.parseToJsonElement(rawJson).asObjectOrNull() }.getOrNull()
+            ?: return null
+        val userObj = root["user_info"]?.asObjectOrNull()
+            ?: root["user"]?.asObjectOrNull()
+            ?: return null
+        val nickname = userObj.stringField("nickname")?.trim()?.ifBlank { null } ?: return null
+        val avatar = userObj["avatar_larger"]?.asObjectOrNull()?.firstUrl()
+            ?: userObj["avatar_medium"]?.asObjectOrNull()?.firstUrl()
+            ?: userObj["avatar_thumb"]?.asObjectOrNull()?.firstUrl()
+        val awemeCount = userObj["aweme_count"]?.asIntOrNull()
+        val secUid = userObj.stringField("sec_uid")?.ifBlank { null } ?: fallbackSecUid
+        return DouyinUserProfile(
+            secUid = secUid,
+            nickname = nickname,
+            avatarUrl = avatar,
+            awemeCount = awemeCount,
+        )
+    }
+
+    /**
+     * Parses a user's published videos response (`/aweme/v1/web/aweme/post/`, `/web/api/v2/aweme/post/`,
+     * or `/aweme/v1/aweme/post/`) into a [MixPagePayload] so creator pages reuse the unified collection UI.
+     */
+    fun parseUserPostPage(
+        rawJson: String,
+        mixId: String,
+        fallbackAuthor: String? = null,
+        fallbackCover: String? = null,
+        requestHeaders: Map<String, String> = defaultRequestHeaders(),
+    ): MixPagePayload? {
+        val root = runCatching { defaultJson.parseToJsonElement(rawJson).asObjectOrNull() }.getOrNull()
+            ?: return null
+        val container = root["data"]?.asObjectOrNull() ?: root
+        val awemeArray = findAwemeListRecursive(container) ?: return null
+
+        val episodes = mutableListOf<ParsedVideo>()
+        awemeArray.forEach { elem ->
+            val obj = elem.asObjectOrNull() ?: return@forEach
+            runCatching {
+                parseAwemeItem(
+                    item = obj,
+                    fallbackAwemeId = obj.stringField("aweme_id").orEmpty(),
+                    isNoteHint = false,
+                    requestHeaders = requestHeaders,
+                    allowMissingMediaUrl = true,
+                )
+            }.getOrNull()?.let { episodes.add(it) }
+        }
+        if (episodes.isEmpty()) return null
+
+        val resolvedAuthor = fallbackAuthor?.takeIf { it.isNotBlank() }
+            ?: episodes.firstOrNull()?.author?.takeIf { it.isNotBlank() && it != "未知作者" }
+            ?: "抖音博主"
+        val resolvedName = "${resolvedAuthor}的作品"
+        val resolvedCover = fallbackCover
+            ?: episodes.firstOrNull()?.authorAvatarUrl
+            ?: episodes.firstOrNull()?.coverUrl
+
+        val nextCursor = container["max_cursor"]?.asLongOrNull()
+            ?: container["cursor"]?.asLongOrNull()
+            ?: 0L
+        val hasMorePrim = container["has_more"] as? JsonPrimitive
+        val hasMore = when {
+            hasMorePrim == null -> false
+            hasMorePrim.booleanOrNull != null -> hasMorePrim.booleanOrNull == true
+            hasMorePrim.intOrNull != null -> hasMorePrim.intOrNull != 0
+            else -> false
+        }
+
+        return MixPagePayload(
+            mixId = mixId,
+            mixName = resolvedName,
+            author = resolvedAuthor,
+            coverUrl = resolvedCover,
+            totalEpisodes = null,
+            episodes = episodes,
+            nextCursor = nextCursor,
+            hasMore = hasMore,
         )
     }
 

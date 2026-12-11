@@ -12,9 +12,11 @@ package io.github.zhangfengran.pillowcast.parser
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.graphics.Bitmap
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import android.view.View
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
@@ -24,6 +26,7 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import dagger.hilt.android.qualifiers.ApplicationContext
+import io.github.zhangfengran.pillowcast.core.model.MixSummary
 import io.github.zhangfengran.pillowcast.core.model.ParsedLink
 import io.github.zhangfengran.pillowcast.core.model.ParsedMix
 import io.github.zhangfengran.pillowcast.core.model.ParsedVideo
@@ -154,6 +157,11 @@ class WebViewDouyinParser @Inject constructor(
                         return null
                     }
 
+                    override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                        super.onPageStarted(view, url, favicon)
+                        view?.evaluateJavascript(HOOK_SCRIPT, null)
+                    }
+
                     override fun onPageFinished(view: WebView?, url: String?) {
                         super.onPageFinished(view, url)
                         Log.d(TAG, "onPageFinished: $url")
@@ -208,6 +216,9 @@ class WebViewDouyinParser @Inject constructor(
         mixId: String,
         onProgress: (loadedCount: Int, totalCount: Int?) -> Unit,
     ): ParsedMix {
+        DouyinIds.parseUserSecUid(mixId)?.let { secUid ->
+            return parseUserWorksInWebView(mixId = mixId, secUid = secUid, onProgress = onProgress)
+        }
         val targetUrl = "https://www.iesdouyin.com/share/mix/detail/$mixId/"
         val firstPageDeferred = CompletableDeferred<Pair<String, MixPagePayload>>()
         var nextPageDeferred: CompletableDeferred<MixPagePayload?>? = null
@@ -360,6 +371,367 @@ class WebViewDouyinParser @Inject constructor(
                 coverUrl = coverUrl,
                 totalEpisodes = totalEpisodes,
                 rawEpisodes = allEpisodes,
+            )
+        } finally {
+            withContext(Dispatchers.Main) {
+                webView?.let { wv ->
+                    wv.stopLoading()
+                    wv.removeJavascriptInterface(BRIDGE_NAME)
+                    wv.webViewClient = WebViewClient()
+                    wv.loadUrl("about:blank")
+                    wv.destroy()
+                }
+            }
+        }
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private suspend fun parseUserWorksInWebView(
+        mixId: String,
+        secUid: String,
+        onProgress: (loadedCount: Int, totalCount: Int?) -> Unit,
+    ): ParsedMix {
+        // Fetch profile anonymously first so we have accurate nickname, avatar, and total works count
+        val profile = withContext(Dispatchers.IO) {
+            runCatching {
+                val req = Request.Builder()
+                    .url("https://www.iesdouyin.com/web/api/v2/user/info/?sec_uid=$secUid")
+                    .header("User-Agent", SharePageDouyinParser.MOBILE_USER_AGENT)
+                    .header("Referer", "https://www.iesdouyin.com/share/user/$secUid")
+                    .get()
+                    .build()
+                httpClient.newCall(req).execute().use { resp ->
+                    if (resp.isSuccessful) {
+                        AwemeJsonParser.parseUserProfileInfo(resp.body.string(), fallbackSecUid = secUid)
+                    } else {
+                        null
+                    }
+                }
+            }.getOrNull()
+        }
+
+        val initialTotal = profile?.awemeCount
+        if (initialTotal != null && initialTotal > 0) {
+            onProgress(0, initialTotal)
+        }
+
+        // Prefer `www.douyin.com/user/{secUid}` first (we verified it can load `/video/{id}` cards
+        // cleanly without captcha when IP is clean), and fall back to mobile `iesdouyin.com/share/user/`
+        // using Android WebView's genuine native UA so Sec-Ch-Ua client hints match.
+        val desktopUrl = "https://www.douyin.com/user/$secUid"
+        val mobileUrl = "https://www.iesdouyin.com/share/user/$secUid"
+        val desktopAttempt = runCatching {
+            loadDouyinUserPostsInWebView(
+                mixId = mixId,
+                targetUrl = desktopUrl,
+                userAgent = DESKTOP_USER_AGENT,
+                viewportWidth = 1280,
+                viewportHeight = 900,
+                profile = profile,
+                onProgress = onProgress,
+            )
+        }
+        if (desktopAttempt.isSuccess) return desktopAttempt.getOrThrow()
+        val desktopErr = desktopAttempt.exceptionOrNull()
+
+        Log.d(TAG, "Desktop user page fallback to iesdouyin share/user/$secUid: ${desktopErr?.message}")
+        val mobileAttempt = runCatching {
+            loadDouyinUserPostsInWebView(
+                mixId = mixId,
+                targetUrl = mobileUrl,
+                userAgent = null, // genuine Android WebView UA so verifycenter never rejects UA/ClientHints mismatch
+                viewportWidth = 412,
+                viewportHeight = 915,
+                profile = profile,
+                onProgress = onProgress,
+            )
+        }
+        if (mobileAttempt.isSuccess) return mobileAttempt.getOrThrow()
+        val mobileErr = mobileAttempt.exceptionOrNull()
+        if (mobileErr is VerificationRequiredException || desktopErr is VerificationRequiredException) {
+            // Always present verification with genuine native Android WebView UA on mobile share page
+            throw VerificationRequiredException(
+                verifyUrl = mobileUrl,
+                mixId = mixId,
+                authorName = profile?.nickname,
+                coverUrl = profile?.avatarUrl,
+                totalEpisodes = profile?.awemeCount,
+                userAgent = null,
+            )
+        }
+        throw mobileErr ?: desktopErr ?: VideoUnavailableException("博主主页加载失败，请稍后重试")
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private suspend fun loadDouyinUserPostsInWebView(
+        mixId: String,
+        targetUrl: String,
+        userAgent: String?,
+        viewportWidth: Int,
+        viewportHeight: Int,
+        profile: DouyinUserProfile?,
+        onProgress: (loadedCount: Int, totalCount: Int?) -> Unit,
+    ): ParsedMix {
+        val firstPageDeferred = CompletableDeferred<MixPagePayload>()
+        var nextPageDeferred: CompletableDeferred<MixPagePayload?>? = null
+        var webView: WebView? = null
+
+        Log.d(TAG, "Starting WebView user posts parse for url=$targetUrl")
+
+        try {
+            withContext(Dispatchers.Main) {
+                val wv = WebView(context)
+                wv.measure(
+                    View.MeasureSpec.makeMeasureSpec(viewportWidth, View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(viewportHeight, View.MeasureSpec.EXACTLY),
+                )
+                wv.layout(0, 0, viewportWidth, viewportHeight)
+                webView = wv
+
+                val cookieManager = CookieManager.getInstance()
+                cookieManager.setAcceptCookie(true)
+                cookieManager.setAcceptThirdPartyCookies(wv, true)
+
+                wv.settings.apply {
+                    javaScriptEnabled = true
+                    domStorageEnabled = true
+                    if (!userAgent.isNullOrBlank()) {
+                        userAgentString = userAgent
+                    }
+                    mediaPlaybackRequiresUserGesture = true
+                    loadsImagesAutomatically = false
+                    blockNetworkImage = true
+                    mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                    cacheMode = WebSettings.LOAD_DEFAULT
+                }
+
+                val bridge = object {
+                    @JavascriptInterface
+                    fun onLog(message: String) {
+                        Log.d(TAG, "[JS User] $message")
+                    }
+
+                    @JavascriptInterface
+                    fun onCaptchaRequired(reason: String) {
+                        Log.d(TAG, "[JS User Captcha] $reason on $targetUrl")
+                        if (!firstPageDeferred.isCompleted) {
+                            firstPageDeferred.completeExceptionally(
+                                VerificationRequiredException(
+                                    verifyUrl = targetUrl,
+                                    mixId = mixId,
+                                    authorName = profile?.nickname,
+                                    coverUrl = profile?.avatarUrl,
+                                    totalEpisodes = profile?.awemeCount,
+                                    userAgent = userAgent,
+                                ),
+                            )
+                        }
+                    }
+
+                    @JavascriptInterface
+                    fun onApiPayload(url: String, body: String) {
+                        if (body.isBlank() || body.length < 40) return
+                        val lowerUrl = url.lowercase()
+                        Log.d(TAG, "[JS User Payload] url=${url.take(120)} len=${body.length} hasAwemeList=${body.contains("\"aweme_list\"")}")
+                        if (!lowerUrl.contains("aweme/post") && !body.contains("\"aweme_list\"") && !body.contains("\"item_list\"")) return
+                        val rawPage = AwemeJsonParser.parseUserPostPage(
+                            rawJson = body,
+                            mixId = mixId,
+                            fallbackAuthor = profile?.nickname,
+                            fallbackCover = profile?.avatarUrl,
+                            requestHeaders = buildHeaders(),
+                        )
+                        if (rawPage == null) {
+                            Log.d(TAG, "[JS User Payload] parseUserPostPage=null sample=${body.take(260)}")
+                            return
+                        }
+                        // For DOM-scraped links, clear placeholder URL so download/online play resolves real streams via parseVideo()
+                        val page = if (url == "/aweme/post/dom_fallback") {
+                            rawPage.copy(episodes = rawPage.episodes.map { it.copy(videoUrl = null, audioOnlyUrl = null, fallbackMusicUrl = null) })
+                        } else {
+                            rawPage
+                        }
+                        if (page.episodes.isEmpty()) return
+
+                        if (!firstPageDeferred.isCompleted) {
+                            firstPageDeferred.complete(page)
+                        } else {
+                            nextPageDeferred?.let { def ->
+                                if (!def.isCompleted) def.complete(page)
+                            }
+                        }
+                    }
+                }
+
+                wv.addJavascriptInterface(bridge, BRIDGE_NAME)
+                wv.webChromeClient = WebChromeClient()
+                wv.webViewClient = object : WebViewClient() {
+                    override fun shouldOverrideUrlLoading(
+                        view: WebView?,
+                        request: WebResourceRequest?,
+                    ): Boolean {
+                        val scheme = request?.url?.scheme?.lowercase().orEmpty()
+                        return scheme != "http" && scheme != "https"
+                    }
+
+                    override fun shouldInterceptRequest(
+                        view: WebView?,
+                        request: WebResourceRequest?,
+                    ): WebResourceResponse? {
+                        val req = request ?: return null
+                        val url = req.url.toString()
+                        if (req.isForMainFrame && isDouyinShareDocument(url)) {
+                            return fetchAndInjectHookHtml(url)
+                        }
+                        return null
+                    }
+
+                    override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                        super.onPageStarted(view, url, favicon)
+                        view?.evaluateJavascript(HOOK_SCRIPT, null)
+                    }
+
+                    override fun onPageFinished(view: WebView?, url: String?) {
+                        super.onPageFinished(view, url)
+                        CookieManager.getInstance().flush()
+                        view?.evaluateJavascript(HOOK_SCRIPT, null)
+                        // First check for real captcha early (without premature DOM fallback so real XHR wins)
+                        mainHandler.postDelayed({
+                            if (!firstPageDeferred.isCompleted) {
+                                view?.evaluateJavascript(USER_CAPTCHA_ONLY_SCRIPT, null)
+                            }
+                        }, 1800L)
+                        // Scroll slightly to trigger lazy /aweme/v1/web/aweme/post/ fetch
+                        mainHandler.postDelayed({
+                            if (!firstPageDeferred.isCompleted) {
+                                view?.evaluateJavascript("window.scrollTo(0, 700);", null)
+                            }
+                        }, 3200L)
+                        // If real XHR hasn't arrived after 6s, fall back to DOM card scraping
+                        mainHandler.postDelayed({
+                            if (!firstPageDeferred.isCompleted) {
+                                view?.evaluateJavascript(USER_CAPTCHA_AND_DOM_PROBE_SCRIPT, null)
+                            }
+                        }, 6000L)
+                        mainHandler.postDelayed({
+                            if (!firstPageDeferred.isCompleted) {
+                                view?.evaluateJavascript("window.scrollTo(0, 1400);", null)
+                                view?.evaluateJavascript(USER_CAPTCHA_AND_DOM_PROBE_SCRIPT, null)
+                            }
+                        }, 9500L)
+                    }
+                }
+
+                wv.loadUrl(targetUrl)
+            }
+
+            val firstPage = withTimeoutOrNull(14_000L) { firstPageDeferred.await() }
+                ?: throw VerificationRequiredException(
+                    verifyUrl = targetUrl,
+                    mixId = mixId,
+                    authorName = profile?.nickname,
+                    coverUrl = profile?.avatarUrl,
+                    totalEpisodes = profile?.awemeCount,
+                    userAgent = userAgent,
+                    message = "博主主页可能需要人机验证，请在弹窗中完成验证后继续",
+                )
+
+            val allEpisodes = mutableListOf<ParsedVideo>()
+            val seenIds = HashSet<String>()
+            var authorName = profile?.nickname ?: firstPage.author
+            var coverUrl = profile?.avatarUrl ?: firstPage.coverUrl
+            val totalCount = profile?.awemeCount
+
+            firstPage.episodes.forEach { if (seenIds.add(it.awemeId)) allEpisodes.add(it) }
+            onProgress(allEpisodes.size, totalCount)
+
+            var hasMore = firstPage.hasMore || (totalCount != null && allEpisodes.size < totalCount)
+            var pageCount = 1
+            var consecutiveEmptyScrolls = 0
+
+            // Scroll the WebView to let Douyin's own JS sign subsequent `aweme/post` pages cleanly
+            while (hasMore && pageCount < 20 && consecutiveEmptyScrolls < 2) {
+                delay(Random.nextLong(1000L, 1800L))
+                val pending = CompletableDeferred<MixPagePayload?>()
+                nextPageDeferred = pending
+
+                withContext(Dispatchers.Main) {
+                    webView?.evaluateJavascript(
+                        """
+                        (function() {
+                          try {
+                            window.scrollTo(0, document.body.scrollHeight);
+                            var containers = document.querySelectorAll('[class*="scroll"], main, #root');
+                            for (var i = 0; i < containers.length; i++) {
+                              containers[i].scrollTop = containers[i].scrollHeight;
+                            }
+                          } catch(e) {}
+                        })();
+                        """.trimIndent(),
+                        null,
+                    )
+                    // Backup DOM check 2.5s after scroll in case cards rendered without XHR capture
+                    mainHandler.postDelayed({
+                        if (!pending.isCompleted) {
+                            webView?.evaluateJavascript(USER_CAPTCHA_AND_DOM_PROBE_SCRIPT, null)
+                        }
+                    }, 2500L)
+                }
+
+                val nextPage = withTimeoutOrNull(7_000L) { pending.await() }
+                if (nextPage == null) {
+                    consecutiveEmptyScrolls++
+                    continue
+                }
+                var added = 0
+                nextPage.episodes.forEach { ep ->
+                    if (seenIds.add(ep.awemeId)) {
+                        allEpisodes.add(ep)
+                        added++
+                    }
+                }
+                if (authorName.isNullOrBlank()) authorName = nextPage.author
+                if (coverUrl.isNullOrBlank()) coverUrl = nextPage.coverUrl
+                onProgress(allEpisodes.size, totalCount)
+
+                if (added == 0) {
+                    consecutiveEmptyScrolls++
+                } else {
+                    consecutiveEmptyScrolls = 0
+                    pageCount++
+                }
+                hasMore = nextPage.hasMore
+            }
+
+            if (allEpisodes.isEmpty()) {
+                throw VideoUnavailableException("未获取到该博主公开发布的作品列表")
+            }
+
+            val resolvedAuthor = authorName?.ifBlank { null } ?: allEpisodes.first().author
+            val resolvedName = "${resolvedAuthor}的作品"
+            val resolvedCover = coverUrl ?: allEpisodes.first().coverUrl
+            val finalTotal = maxOf(totalCount ?: 0, allEpisodes.size)
+
+            val normalized = allEpisodes.mapIndexed { idx, ep ->
+                ep.copy(
+                    author = resolvedAuthor,
+                    mixInfo = MixSummary(
+                        mixId = mixId,
+                        name = resolvedName,
+                        currentEpisode = idx + 1,
+                        totalEpisodes = finalTotal,
+                        coverUrl = resolvedCover,
+                    ),
+                )
+            }
+
+            return ParsedMix(
+                mixId = mixId,
+                name = resolvedName,
+                author = resolvedAuthor,
+                coverUrl = resolvedCover,
+                totalEpisodes = finalTotal,
+                episodes = normalized,
             )
         } finally {
             withContext(Dispatchers.Main) {
@@ -538,6 +910,8 @@ class WebViewDouyinParser @Inject constructor(
         private const val TAG = "PillowCastWV"
         private const val BRIDGE_NAME = "PillowCastBridge"
         private const val TIMEOUT_MS = 18_000L
+        private const val DESKTOP_USER_AGENT =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
         private val HOOK_SCRIPT = """
             (function() {
@@ -549,7 +923,7 @@ class WebViewDouyinParser @Inject constructor(
                   if (!text || text.length < 20) return;
                   var u = String(url || '');
                   if (u.indexOf('/aweme/') >= 0 || u.indexOf('/web/api/') >= 0 || u.indexOf('reflow') >= 0 ||
-                      text.indexOf('play_addr') >= 0 || text.indexOf('item_list') >= 0 ||
+                      text.indexOf('play_addr') >= 0 || text.indexOf('item_list') >= 0 || text.indexOf('aweme_list') >= 0 ||
                       text.indexOf('aweme_detail') >= 0 || text.indexOf('play_url') >= 0 || text.indexOf('filter_list') >= 0) {
                     window.$BRIDGE_NAME.onApiPayload(u, text);
                   }
@@ -587,6 +961,81 @@ class WebViewDouyinParser @Inject constructor(
                   });
                 };
               }
+            })();
+        """.trimIndent()
+
+        private val USER_CAPTCHA_ONLY_SCRIPT = """
+            (function() {
+              try {
+                var title = String(document.title || '');
+                var captchaEl = document.querySelector('#captcha_container, [class*="captcha-verify"], [id*="captcha-verify"], iframe[src*="verifycenter"]');
+                var isVisibleCaptcha = !!(captchaEl && captchaEl.offsetWidth > 50 && captchaEl.offsetHeight > 50);
+                if (title.indexOf('验证') >= 0 || title.indexOf('Captcha') >= 0 || isVisibleCaptcha) {
+                  if (window.$BRIDGE_NAME && window.$BRIDGE_NAME.onCaptchaRequired) {
+                    window.$BRIDGE_NAME.onCaptchaRequired('title=' + title);
+                  }
+                }
+              } catch (e) {}
+            })();
+        """.trimIndent()
+
+        private val USER_CAPTCHA_AND_DOM_PROBE_SCRIPT = """
+            (function() {
+              try {
+                var title = String(document.title || '');
+                // Only treat as captcha when the page title explicitly indicates verification
+                // or a visible captcha container/iframe is rendered — DO NOT match `<script src="...captcha/index.js">`
+                // which ByteDance includes on every normal page!
+                var captchaEl = document.querySelector('#captcha_container, [class*="captcha-verify"], [id*="captcha-verify"], iframe[src*="verifycenter"]');
+                var isVisibleCaptcha = !!(captchaEl && captchaEl.offsetWidth > 50 && captchaEl.offsetHeight > 50);
+                if (title.indexOf('验证') >= 0 || title.indexOf('Captcha') >= 0 || isVisibleCaptcha) {
+                  if (window.$BRIDGE_NAME && window.$BRIDGE_NAME.onCaptchaRequired) {
+                    window.$BRIDGE_NAME.onCaptchaRequired('title=' + title);
+                  }
+                  return;
+                }
+                if (window._ROUTER_DATA) {
+                  var raw = JSON.stringify(window._ROUTER_DATA);
+                  if (raw.indexOf('"aweme_list"') >= 0 || raw.indexOf('"item_list"') >= 0) {
+                    window.$BRIDGE_NAME.onApiPayload('/aweme/post/router_data', raw);
+                    return;
+                  }
+                }
+                // Fallback: scrape rendered /video/{id} links from creator grid if XHR already fired early
+                var links = document.querySelectorAll('a[href*="/video/"], a[href*="/note/"], [data-aweme-id]');
+                var seen = {};
+                var list = [];
+                for (var i = 0; i < links.length; i++) {
+                  var a = links[i];
+                  var id = a.getAttribute('data-aweme-id') || '';
+                  if (!id) {
+                    var href = a.getAttribute('href') || '';
+                    var m = href.match(/\/(?:share\/)?(?:video|note)\/(\d{15,22})/);
+                    if (m) id = m[1];
+                  }
+                  if (!id || seen[id]) continue;
+                  seen[id] = true;
+                  var img = a.querySelector('img');
+                  var alt = img ? (img.getAttribute('alt') || '') : '';
+                  var txt = (alt || a.getAttribute('title') || a.innerText || '').replace(/\s+/g, ' ').trim();
+                  var cover = img ? (img.getAttribute('src') || '') : '';
+                  list.push({
+                    aweme_id: id,
+                    desc: txt || ('抖音作品 ' + id),
+                    create_time: 0,
+                    author: { nickname: '' },
+                    video: {
+                      duration: 0,
+                      cover: cover ? { url_list: [cover] } : null
+                    }
+                  });
+                }
+                window.$BRIDGE_NAME.onLog('User DOM probe: title=' + title + ' links=' + list.length + ' imgs=' + document.querySelectorAll('img').length);
+                if (list.length > 0 && window.$BRIDGE_NAME && window.$BRIDGE_NAME.onApiPayload) {
+                  var synth = JSON.stringify({ status_code: 0, has_more: 0, max_cursor: 0, aweme_list: list });
+                  window.$BRIDGE_NAME.onApiPayload('/aweme/post/dom_fallback', synth);
+                }
+              } catch (e) {}
             })();
         """.trimIndent()
 

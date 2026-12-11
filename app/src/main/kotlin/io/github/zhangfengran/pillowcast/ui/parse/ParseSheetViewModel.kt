@@ -26,6 +26,7 @@ import io.github.zhangfengran.pillowcast.core.model.ParsedVideo
 import io.github.zhangfengran.pillowcast.core.model.Track
 import io.github.zhangfengran.pillowcast.parser.DouyinParser
 import io.github.zhangfengran.pillowcast.parser.PlatformLinkDetector
+import io.github.zhangfengran.pillowcast.parser.VerificationRequiredException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -68,6 +69,17 @@ sealed interface ParseSheetUiState {
         val collectionName: String,
         val enqueuedCount: Int,
         val skippedCount: Int,
+    ) : ParseSheetUiState
+
+    data class VerificationRequired(
+        val rawInput: String,
+        val verifyUrl: String,
+        val mixId: String?,
+        val authorName: String?,
+        val coverUrl: String?,
+        val totalEpisodes: Int?,
+        val userAgent: String?,
+        val message: String,
     ) : ParseSheetUiState
 
     data class Error(
@@ -128,10 +140,23 @@ class ParseSheetViewModel @Inject constructor(
                     }
                 }
             }.onFailure { err ->
-                _state.value = ParseSheetUiState.Error(
-                    rawInput = trimmed,
-                    message = err.message ?: "解析失败，请稍后重试",
-                )
+                _state.value = if (err is VerificationRequiredException) {
+                    ParseSheetUiState.VerificationRequired(
+                        rawInput = trimmed,
+                        verifyUrl = err.verifyUrl,
+                        mixId = err.mixId,
+                        authorName = err.authorName,
+                        coverUrl = err.coverUrl,
+                        totalEpisodes = err.totalEpisodes,
+                        userAgent = err.userAgent,
+                        message = err.message,
+                    )
+                } else {
+                    ParseSheetUiState.Error(
+                        rawInput = trimmed,
+                        message = err.message ?: "解析失败，请稍后重试",
+                    )
+                }
             }
         }
     }
@@ -186,11 +211,35 @@ class ParseSheetViewModel @Inject constructor(
                     downloadedIds = downloadedIds,
                 )
             }.onFailure { err ->
-                _state.value = ParseSheetUiState.Error(
-                    rawInput = canonicalUrl,
-                    message = err.message ?: "拉取合集列表失败",
-                )
+                _state.value = if (err is VerificationRequiredException) {
+                    ParseSheetUiState.VerificationRequired(
+                        rawInput = canonicalUrl,
+                        verifyUrl = err.verifyUrl,
+                        mixId = err.mixId,
+                        authorName = err.authorName,
+                        coverUrl = err.coverUrl,
+                        totalEpisodes = err.totalEpisodes,
+                        userAgent = err.userAgent,
+                        message = err.message,
+                    )
+                } else {
+                    ParseSheetUiState.Error(
+                        rawInput = canonicalUrl,
+                        message = err.message ?: "拉取合集列表失败",
+                    )
+                }
             }
+        }
+    }
+
+    fun onVerifiedMixCaptured(rawInput: String, mix: ParsedMix) {
+        viewModelScope.launch {
+            val downloadedIds = trackDao.getAllDownloadedTrackIds().toSet()
+            _state.value = ParseSheetUiState.ParsedCollection(
+                rawInput = rawInput,
+                mix = mix,
+                downloadedIds = downloadedIds,
+            )
         }
     }
 

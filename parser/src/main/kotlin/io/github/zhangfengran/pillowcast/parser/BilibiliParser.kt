@@ -91,6 +91,10 @@ class BilibiliParser(
                 val mixId = BilibiliIds.buildSeriesMixId(link.mid, link.seriesId)
                 ParseResult.Mix(parseMix(mixId, onMixProgress))
             }
+            is BilibiliLink.Uploader -> {
+                val mixId = BilibiliIds.buildUploaderMixId(link.mid)
+                ParseResult.Mix(parseMix(mixId, onMixProgress))
+            }
             is BilibiliLink.Unsupported -> throw UnsupportedLinkException(link.reason)
             is BilibiliLink.Short -> throw InvalidLinkException("哔哩哔哩短链接重定向后无法识别稿件或合集 ID")
         }
@@ -130,6 +134,7 @@ class BilibiliParser(
             }
             is BilibiliIds.MixKey.Season -> parseSeasonMix(mixId, key.mid, key.seasonId, onProgress)
             is BilibiliIds.MixKey.Series -> parseSeriesMix(mixId, key.mid, key.seriesId, onProgress)
+            is BilibiliIds.MixKey.Uploader -> parseUploaderMix(mixId, key.mid, onProgress)
             null -> throw InvalidLinkException("无效的哔哩哔哩合集 ID：$mixId")
         }
     }
@@ -143,7 +148,7 @@ class BilibiliParser(
         }
     }
 
-    private suspend fun parseVideoByIds(
+    internal suspend fun parseVideoByIds(
         bvid: String?,
         aid: Long?,
         requestedPage: Int?,
@@ -360,6 +365,147 @@ class BilibiliParser(
         }
         ensureGuestSession(forceRefresh = false)
         return fetchViewDetailApi(bvid = bvid, aid = aid)
+    }
+
+    private suspend fun parseUploaderMix(
+        mixId: String,
+        mid: Long,
+        onProgress: (loadedCount: Int, totalCount: Int?) -> Unit,
+    ): ParsedMix {
+        syncExternalCookies()
+        ensureGuestSession(forceRefresh = false)
+        val base = apiBaseUrl.trimEnd('/')
+        val spaceReferer = "https://space.bilibili.com/$mid/video"
+        val isAuthenticated = cookieJar.hasCookie(resolveCookieDomain(), "SESSDATA")
+
+        // Fetch UP主 profile via anonymous non-WBI `/x/web-interface/card`
+        val card = runCatching {
+            val cardBody = fetchApiJson(
+                url = "$base/x/web-interface/card?mid=$mid",
+                referer = spaceReferer,
+                origin = "https://space.bilibili.com",
+            )
+            BilibiliJsonParser.parseUploaderCard(cardBody, fallbackMid = mid)
+        }.getOrNull()
+
+        var authorName = card?.name ?: "UP 主 $mid"
+        var coverUrl = card?.avatarUrl
+        var totalCount = card?.archiveCount
+        if (totalCount != null && totalCount > 0) {
+            onProgress(0, totalCount)
+        }
+
+        val allEpisodes = mutableListOf<ParsedVideo>()
+        val seenIds = HashSet<String>()
+        // Authenticated sessions use a stricter polite pacing (1.2s~2.2s) to keep user's account safe
+        val creatorDelayRange = when {
+            pageDelayRangeMs.last <= 0L -> 0L..0L
+            isAuthenticated -> 1200L..2200L
+            else -> 850L..1450L
+        }
+        var pageNum = 1
+
+        while (pageNum <= MAX_CREATOR_PAGES) {
+            if (pageNum > 1 && creatorDelayRange.last > 0L) {
+                delay(Random.nextLong(creatorDelayRange.first, creatorDelayRange.last + 1))
+            }
+
+            suspend fun fetchSearchPage(): BilibiliArchiveListPage {
+                val rawParams = mapOf(
+                    "mid" to mid.toString(),
+                    "ps" to "30",
+                    "tid" to "0",
+                    "pn" to pageNum.toString(),
+                    "order" to "pubdate",
+                    "platform" to "web",
+                    "web_location" to "1550101",
+                )
+                val paramsWithDm = BilibiliTicketSigner.appendDmFingerprintParams(rawParams)
+                return executeApiWith412AndWbiRetry { keys ->
+                    val query = if (keys != null) {
+                        BilibiliWbiSigner.signQuery(paramsWithDm, keys.mixinKey)
+                    } else {
+                        paramsWithDm.entries.joinToString("&") { "${it.key}=${it.value}" }
+                    }
+                    val body = fetchApiJson(
+                        url = "$base/x/space/wbi/arc/search?$query",
+                        referer = spaceReferer,
+                        origin = "https://space.bilibili.com",
+                    )
+                    BilibiliJsonParser.parseUploaderSearchPage(
+                        rawJson = body,
+                        mixId = mixId,
+                        fallbackAuthor = authorName,
+                        fallbackCover = coverUrl,
+                        episodeOffset = allEpisodes.size,
+                    )
+                }
+            }
+
+            val pageAttempt = runCatching { fetchSearchPage() }
+            val page = if (pageAttempt.isSuccess) {
+                pageAttempt.getOrThrow()
+            } else {
+                // On page 1, propagate so WebView fallback can solve WAF; on later pages, cool down
+                // and retry once before gracefully returning all pages fetched so far.
+                if (allEpisodes.isEmpty()) {
+                    throw pageAttempt.exceptionOrNull()!!
+                }
+                if (creatorDelayRange.last > 0L) {
+                    delay(2_500L)
+                }
+                ensureGuestSession(forceRefresh = true)
+                runCatching { fetchSearchPage() }.getOrNull() ?: break
+            }
+
+            if (page.totalCount != null) totalCount = page.totalCount
+            if (coverUrl == null) coverUrl = page.coverUrl
+            page.episodes.firstOrNull()?.author?.takeIf { it.isNotBlank() && !it.startsWith("UP 主") }?.let {
+                authorName = it
+            }
+
+            var addedInPage = 0
+            page.episodes.forEach { ep ->
+                if (seenIds.add(ep.awemeId)) {
+                    allEpisodes.add(ep)
+                    addedInPage++
+                }
+            }
+            onProgress(allEpisodes.size, totalCount)
+
+            if (!page.hasMore || addedInPage == 0) break
+            pageNum++
+        }
+
+        if (allEpisodes.isEmpty()) {
+            throw VideoUnavailableException("未获取到该 UP 主的投稿视频列表")
+        }
+
+        val resolvedName = "${authorName}的投稿"
+        val resolvedCover = coverUrl ?: allEpisodes.first().coverUrl
+        val finalTotal = maxOf(totalCount ?: 0, allEpisodes.size)
+
+        val normalized = allEpisodes.mapIndexed { idx, ep ->
+            ep.copy(
+                author = authorName,
+                mixInfo = MixSummary(
+                    mixId = mixId,
+                    name = resolvedName,
+                    currentEpisode = idx + 1,
+                    totalEpisodes = finalTotal,
+                    coverUrl = resolvedCover,
+                ),
+            )
+        }
+
+        return ParsedMix(
+            mixId = mixId,
+            name = resolvedName,
+            author = authorName,
+            coverUrl = resolvedCover,
+            totalEpisodes = finalTotal,
+            episodes = normalized,
+        )
     }
 
     private suspend fun parseSeasonMix(
@@ -755,8 +901,15 @@ class BilibiliParser(
 
     private fun syncExternalCookies() {
         val raw = runCatching { externalCookieProvider?.invoke() }.getOrNull()
-        if (raw.isNullOrBlank()) return
         val domain = resolveCookieDomain()
+        if (raw.isNullOrBlank()) {
+            // Ensure logged-out auth cookies are purged from the in-memory jar immediately
+            listOf("SESSDATA", "bili_jct", "DedeUserID", "DedeUserID__ckMd5", "sid").forEach {
+                cookieJar.removeDomainCookie(domain, it)
+            }
+            return
+        }
+        val incomingKeys = HashSet<String>()
         raw.split(';').forEach { part ->
             val trimmed = part.trim()
             val eq = trimmed.indexOf('=')
@@ -764,8 +917,15 @@ class BilibiliParser(
                 val name = trimmed.substring(0, eq).trim()
                 val value = trimmed.substring(eq + 1).trim()
                 if (name.isNotBlank() && value.isNotBlank()) {
+                    incomingKeys.add(name)
                     cookieJar.putDomainCookie(domain, name, value)
                 }
+            }
+        }
+        // If user logged out (SESSDATA no longer in external cookies), remove stale auth tokens
+        if ("SESSDATA" !in incomingKeys) {
+            listOf("SESSDATA", "bili_jct", "DedeUserID", "DedeUserID__ckMd5", "sid").forEach {
+                cookieJar.removeDomainCookie(domain, it)
             }
         }
     }
@@ -912,6 +1072,7 @@ class BilibiliParser(
         private const val WBI_TTL_MS = 6L * 3600_000L
         private const val SEASON_CACHE_TTL_MS = 2L * 60_000L
         private const val MAX_PAGES = 40
+        private const val MAX_CREATOR_PAGES = 30
     }
 }
 
@@ -937,7 +1098,28 @@ class CompositeBilibiliParser(
         return when (link) {
             is BilibiliLink.Video -> {
                 val trackId = BilibiliIds.buildTrackId(link.bvid, link.aid, link.page ?: 1)
-                ParseResult.SingleVideo(parseVideo(trackId))
+                val primary = runCatching {
+                    primaryParser.parseVideoByIds(
+                        bvid = link.bvid,
+                        aid = link.aid,
+                        requestedPage = link.page,
+                        discoverAuthorCollection = true,
+                    )
+                }
+                val video = if (primary.isSuccess) {
+                    primary.getOrThrow()
+                } else {
+                    val err = primary.exceptionOrNull()
+                    if (err is InvalidLinkException || err is UnsupportedLinkException) throw err
+                    if (webViewFallbackParser != null) {
+                        webViewFallbackParser.parseVideo(trackId, isNote = false)
+                    } else if (err is BilibiliHttp412Exception) {
+                        throw RateLimitedException(err.message)
+                    } else {
+                        throw err ?: VideoUnavailableException("无法解析该哔哩哔哩视频，请稍后重试")
+                    }
+                }
+                ParseResult.SingleVideo(video)
             }
             is BilibiliLink.Season -> {
                 val mixId = BilibiliIds.buildSeasonMixId(link.mid, link.seasonId)
@@ -945,6 +1127,10 @@ class CompositeBilibiliParser(
             }
             is BilibiliLink.Series -> {
                 val mixId = BilibiliIds.buildSeriesMixId(link.mid, link.seriesId)
+                ParseResult.Mix(parseMix(mixId, onMixProgress))
+            }
+            is BilibiliLink.Uploader -> {
+                val mixId = BilibiliIds.buildUploaderMixId(link.mid)
                 ParseResult.Mix(parseMix(mixId, onMixProgress))
             }
             is BilibiliLink.Unsupported -> throw UnsupportedLinkException(link.reason)
@@ -1011,6 +1197,10 @@ private class BilibiliCookieJar : CookieJar {
     fun putDomainCookie(domain: String, name: String, value: String) {
         val map = domainCookies.computeIfAbsent(domain) { ConcurrentHashMap() }
         map[name] = value
+    }
+
+    fun removeDomainCookie(domain: String, name: String) {
+        domainCookies[domain]?.remove(name)
     }
 
     fun hasCookie(domain: String, name: String): Boolean =

@@ -63,6 +63,13 @@ data class BilibiliAuthorCollectionPreview(
     val previewAids: List<Long>,
 )
 
+data class BilibiliUploaderCard(
+    val mid: Long,
+    val name: String,
+    val avatarUrl: String?,
+    val archiveCount: Int?,
+)
+
 /**
  * JSON parsers for Bilibili Web APIs:
  * - `/x/web-interface/nav` (WBI `img_key` / `sub_key`)
@@ -596,6 +603,117 @@ object BilibiliJsonParser {
         parseBucket("seasons_list", isSeries = false)
         parseBucket("series_list", isSeries = true)
         return result
+    }
+
+    /**
+     * Parses `/x/web-interface/card?mid={mid}` (anonymous non-WBI profile endpoint).
+     */
+    fun parseUploaderCard(rawJson: String, fallbackMid: Long): BilibiliUploaderCard? {
+        val root = runCatching { defaultJson.parseToJsonElement(rawJson).asObjectOrNull() }.getOrNull()
+            ?: return null
+        if ((root["code"]?.asIntOrNull() ?: -1) != 0) return null
+        val data = root["data"]?.asObjectOrNull() ?: return null
+        val card = data["card"]?.asObjectOrNull() ?: return null
+        val name = card.stringField("name")?.trim()?.ifBlank { null } ?: return null
+        val mid = card.stringField("mid")?.toLongOrNull()
+            ?: card["mid"]?.asLongOrNull()
+            ?: fallbackMid
+        val avatar = normalizeImageUrl(card.stringField("face"))
+        val archiveCount = data["archive_count"]?.asIntOrNull()
+        return BilibiliUploaderCard(
+            mid = mid,
+            name = name,
+            avatarUrl = avatar,
+            archiveCount = archiveCount,
+        )
+    }
+
+    /**
+     * Parses `/x/space/wbi/arc/search` (or `/x/space/arc/search`) response containing an UP主's
+     * published videos (`data.list.vlist[]`).
+     */
+    fun parseUploaderSearchPage(
+        rawJson: String,
+        mixId: String,
+        fallbackAuthor: String,
+        fallbackCover: String? = null,
+        episodeOffset: Int = 0,
+    ): BilibiliArchiveListPage {
+        val root = runCatching { defaultJson.parseToJsonElement(rawJson).asObjectOrNull() }.getOrNull()
+            ?: throw NetworkParseException("哔哩哔哩 UP 主作品接口返回格式异常")
+        val code = root["code"]?.asIntOrNull() ?: -1
+        if (code == -352) throw BilibiliWbiRejectedException()
+        if (code != 0) {
+            throw mapApiError(code, root.stringField("message").orEmpty())
+        }
+
+        val data = root["data"]?.asObjectOrNull()
+            ?: throw VideoUnavailableException("未获取到 UP 主投稿列表")
+        val pageObj = data["page"]?.asObjectOrNull()
+        val total = pageObj?.get("count")?.asIntOrNull()
+        val pageSize = pageObj?.get("ps")?.asIntOrNull() ?: 30
+        val pageNum = pageObj?.get("pn")?.asIntOrNull() ?: 1
+
+        val vlist = data["list"]?.asObjectOrNull()?.get("vlist")?.asArrayOrNull()
+        var resolvedAuthor = fallbackAuthor
+        val episodes = vlist?.mapIndexedNotNull { idx, elem ->
+            val obj = elem.asObjectOrNull() ?: return@mapIndexedNotNull null
+            val bvid = obj.stringField("bvid").orEmpty().trim()
+            val aid = obj["aid"]?.asLongOrNull() ?: 0L
+            if (bvid.isBlank() && aid <= 0L) return@mapIndexedNotNull null
+
+            val epNum = episodeOffset + idx + 1
+            val epTitle = obj.stringField("title")?.trim()?.ifBlank { null } ?: "作品 $epNum"
+            val epAuthor = obj.stringField("author")?.trim()?.ifBlank { null } ?: resolvedAuthor
+            if (epAuthor.isNotBlank() && resolvedAuthor.startsWith("UP 主")) {
+                resolvedAuthor = epAuthor
+            }
+            val epCover = normalizeImageUrl(obj.stringField("pic")) ?: fallbackCover
+            val durationSec = parseClockDurationSec(obj.stringField("length"))
+            val pubTimeSec = obj["created"]?.asLongOrNull() ?: 0L
+
+            ParsedVideo(
+                awemeId = BilibiliIds.buildTrackId(bvid.ifBlank { null }, aid.takeIf { it > 0L }, page = 1),
+                title = epTitle,
+                author = epAuthor,
+                coverUrl = epCover,
+                durationMs = durationSec.coerceAtLeast(0L) * 1000L,
+                publishTimeSec = pubTimeSec,
+                mixInfo = MixSummary(
+                    mixId = mixId,
+                    name = "${epAuthor}的投稿",
+                    currentEpisode = epNum,
+                    totalEpisodes = total,
+                    coverUrl = fallbackCover ?: epCover,
+                ),
+                requestHeaders = defaultRequestHeaders(),
+            )
+        }.orEmpty()
+
+        val loadedSoFar = episodeOffset + episodes.size
+        val hasMore = episodes.isNotEmpty() && (
+            (total != null && loadedSoFar < total) ||
+                (total == null && episodes.size >= pageSize && pageNum < 20)
+            )
+
+        return BilibiliArchiveListPage(
+            listName = if (resolvedAuthor.isNotBlank()) "${resolvedAuthor}的投稿" else null,
+            coverUrl = fallbackCover ?: episodes.firstOrNull()?.coverUrl,
+            totalCount = total,
+            episodes = episodes,
+            hasMore = hasMore,
+        )
+    }
+
+    internal fun parseClockDurationSec(raw: String?): Long {
+        if (raw.isNullOrBlank()) return 0L
+        val parts = raw.trim().split(':').mapNotNull { it.trim().toLongOrNull() }
+        return when (parts.size) {
+            2 -> parts[0] * 60L + parts[1]
+            3 -> parts[0] * 3600L + parts[1] * 60L + parts[2]
+            1 -> parts[0]
+            else -> 0L
+        }
     }
 
     /**
