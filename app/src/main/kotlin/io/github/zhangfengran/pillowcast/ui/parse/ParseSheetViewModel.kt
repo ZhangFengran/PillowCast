@@ -25,6 +25,7 @@ import io.github.zhangfengran.pillowcast.core.model.ParsedMix
 import io.github.zhangfengran.pillowcast.core.model.ParsedVideo
 import io.github.zhangfengran.pillowcast.core.model.Track
 import io.github.zhangfengran.pillowcast.parser.DouyinParser
+import io.github.zhangfengran.pillowcast.parser.PlatformLinkDetector
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -36,7 +37,7 @@ sealed interface ParseSheetUiState {
     data object Idle : ParseSheetUiState
     data class Parsing(
         val rawInput: String,
-        val statusText: String = "正在解析抖音链接…",
+        val statusText: String = "正在解析链接…",
     ) : ParseSheetUiState
 
     data class ParsedSingle(
@@ -96,11 +97,13 @@ class ParseSheetViewModel @Inject constructor(
     fun parse(rawInput: String) {
         val trimmed = rawInput.trim()
         if (trimmed.isEmpty()) {
-            _state.value = ParseSheetUiState.Error(rawInput, "请先粘贴抖音链接或分享文本")
+            _state.value = ParseSheetUiState.Error(rawInput, "请先粘贴抖音或哔哩哔哩链接 / 分享文本")
             return
         }
+        val platformHint = PlatformLinkDetector.detect(trimmed)?.platform?.displayName
+        val initialStatus = if (platformHint != null) "正在解析${platformHint}链接…" else "正在解析链接…"
         viewModelScope.launch {
-            _state.value = ParseSheetUiState.Parsing(trimmed, "正在解析抖音链接…")
+            _state.value = ParseSheetUiState.Parsing(trimmed, initialStatus)
             runCatching {
                 val result = parser.parseInputResult(trimmed) { loaded, total ->
                     val label = if (total != null && total > 0) {
@@ -163,9 +166,10 @@ class ParseSheetViewModel @Inject constructor(
     }
 
     fun loadMixById(mixId: String, mixName: String = "") {
+        val canonicalUrl = PlatformLinkDetector.buildCanonicalCollectionUrl(mixId)
         viewModelScope.launch {
             val hint = if (mixName.isNotBlank()) "正在拉取合集《$mixName》集数列表…" else "正在拉取合集列表…"
-            _state.value = ParseSheetUiState.Parsing("https://www.douyin.com/collection/$mixId", hint)
+            _state.value = ParseSheetUiState.Parsing(canonicalUrl, hint)
             runCatching {
                 val mix = parser.parseMix(mixId) { loaded, total ->
                     val label = if (total != null && total > 0) {
@@ -173,17 +177,17 @@ class ParseSheetViewModel @Inject constructor(
                     } else {
                         "正在拉取合集列表（已获取 $loaded 集）…"
                     }
-                    _state.value = ParseSheetUiState.Parsing("https://www.douyin.com/collection/$mixId", label)
+                    _state.value = ParseSheetUiState.Parsing(canonicalUrl, label)
                 }
                 val downloadedIds = trackDao.getAllDownloadedTrackIds().toSet()
                 _state.value = ParseSheetUiState.ParsedCollection(
-                    rawInput = "https://www.douyin.com/collection/$mixId",
+                    rawInput = canonicalUrl,
                     mix = mix,
                     downloadedIds = downloadedIds,
                 )
             }.onFailure { err ->
                 _state.value = ParseSheetUiState.Error(
-                    rawInput = "https://www.douyin.com/collection/$mixId",
+                    rawInput = canonicalUrl,
                     message = err.message ?: "拉取合集列表失败",
                 )
             }

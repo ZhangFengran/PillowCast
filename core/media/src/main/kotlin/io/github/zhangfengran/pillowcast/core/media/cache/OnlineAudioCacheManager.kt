@@ -19,6 +19,7 @@ import androidx.media3.database.StandaloneDatabaseProvider
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.ResolvingDataSource
 import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.datasource.cache.CacheWriter
 import androidx.media3.datasource.cache.ContentMetadata
@@ -27,6 +28,7 @@ import androidx.media3.datasource.cache.SimpleCache
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import dagger.hilt.android.qualifiers.ApplicationContext
 import io.github.zhangfengran.pillowcast.core.datastore.SettingsRepository
+import io.github.zhangfengran.pillowcast.parser.BilibiliIds
 import io.github.zhangfengran.pillowcast.parser.SharePageDouyinParser
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
@@ -77,12 +79,15 @@ class OnlineAudioCacheManager @Inject constructor(
     }
 
     fun buildPlaybackDataSourceFactory(): DataSource.Factory {
-        val httpFactory = OkHttpDataSource.Factory(okHttpClient)
-            .setUserAgent(SharePageDouyinParser.MOBILE_USER_AGENT)
-            .setDefaultRequestProperties(
-                mapOf("Referer" to "https://www.douyin.com/"),
+        val rawHttpFactory = OkHttpDataSource.Factory(okHttpClient)
+        val platformAwareHttpFactory = ResolvingDataSource.Factory(rawHttpFactory) { dataSpec ->
+            val headers = defaultHeadersForStream(
+                cacheKey = dataSpec.key.orEmpty(),
+                streamUrl = dataSpec.uri.toString(),
             )
-        val upstreamFactory = DefaultDataSource.Factory(context, httpFactory)
+            dataSpec.withAdditionalHeaders(headers)
+        }
+        val upstreamFactory = DefaultDataSource.Factory(context, platformAwareHttpFactory)
         return CacheDataSource.Factory()
             .setCache(getCache())
             .setUpstreamDataSourceFactory(upstreamFactory)
@@ -110,6 +115,7 @@ class OnlineAudioCacheManager @Inject constructor(
     suspend fun precacheTrack(
         cacheKey: String,
         streamUrl: String,
+        requestHeaders: Map<String, String> = emptyMap(),
         maxBytes: Long = 6L * 1024L * 1024L,
     ) = withContext(Dispatchers.IO) {
         runCatching {
@@ -117,9 +123,9 @@ class OnlineAudioCacheManager @Inject constructor(
             val cachedAlready = cache.getCachedBytes(cacheKey, 0L, maxBytes)
             if (cachedAlready >= maxBytes / 2L) return@runCatching
 
+            val headers = requestHeaders.ifEmpty { defaultHeadersForStream(cacheKey, streamUrl) }
             val httpFactory = OkHttpDataSource.Factory(okHttpClient)
-                .setUserAgent(SharePageDouyinParser.MOBILE_USER_AGENT)
-                .setDefaultRequestProperties(mapOf("Referer" to "https://www.douyin.com/"))
+                .setDefaultRequestProperties(headers)
             val cacheDataSource = CacheDataSource.Factory()
                 .setCache(cache)
                 .setUpstreamDataSourceFactory(httpFactory)
@@ -185,4 +191,29 @@ class OnlineAudioCacheManager @Inject constructor(
                 destFile.length() == contentLength
             }.getOrDefault(false)
         }
+
+    private fun defaultHeadersForStream(cacheKey: String, streamUrl: String): Map<String, String> {
+        val lowerUrl = streamUrl.lowercase()
+        val isBilibili = BilibiliIds.isBilibiliTrackId(cacheKey) ||
+            lowerUrl.contains("bilivideo.") ||
+            lowerUrl.contains("bilibili.com") ||
+            lowerUrl.contains("hdslb.com") ||
+            lowerUrl.contains("akamaized.net")
+        return if (isBilibili) {
+            mapOf(
+                "User-Agent" to BILIBILI_STREAM_UA,
+                "Referer" to "https://www.bilibili.com/",
+            )
+        } else {
+            mapOf(
+                "User-Agent" to SharePageDouyinParser.MOBILE_USER_AGENT,
+                "Referer" to "https://www.douyin.com/",
+            )
+        }
+    }
+
+    companion object {
+        private const val BILIBILI_STREAM_UA =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+    }
 }

@@ -90,6 +90,7 @@ import coil3.compose.AsyncImage
 import io.github.zhangfengran.pillowcast.core.model.AudioCollection
 import io.github.zhangfengran.pillowcast.core.model.Track
 import io.github.zhangfengran.pillowcast.core.model.TrackSortOrder
+import io.github.zhangfengran.pillowcast.parser.PlatformLinkDetector
 import io.github.zhangfengran.pillowcast.ui.common.Formatters
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -200,6 +201,9 @@ fun LibraryScreen(
 
         // Clipboard auto-detection banner (PRD §4.1.3 P1)
         if (!detectedClipboardText.isNullOrBlank()) {
+            val detectedPlatformName = remember(detectedClipboardText) {
+                PlatformLinkDetector.detect(detectedClipboardText)?.platform?.displayName ?: "视频"
+            }
             Surface(
                 color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
                 shape = RoundedCornerShape(12.dp),
@@ -214,7 +218,7 @@ fun LibraryScreen(
                     Icon(Icons.Rounded.Link, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(8.dp))
                     Text(
-                        text = "检测到剪贴板抖音链接",
+                        text = "检测到剪贴板${detectedPlatformName}链接",
                         style = MaterialTheme.typography.bodySmall,
                         modifier = Modifier.weight(1f),
                     )
@@ -237,7 +241,7 @@ fun LibraryScreen(
                 onValueChange = { linkInput = it },
                 modifier = Modifier.weight(1f),
                 singleLine = true,
-                placeholder = { Text("粘贴抖音视频或合集链接…", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                placeholder = { Text("粘贴抖音或哔哩哔哩视频 / 合集链接…", maxLines = 1, overflow = TextOverflow.Ellipsis) },
                 trailingIcon = {
                     if (linkInput.isNotEmpty()) {
                         IconButton(onClick = { linkInput = "" }) {
@@ -316,7 +320,7 @@ fun LibraryScreen(
                             style = MaterialTheme.typography.titleMedium,
                         )
                         Text(
-                            "分享任意抖音合集链接，或分享属于合集的视频，即可一键按合集整理批量下载。",
+                            "分享任意抖音/哔哩哔哩合集或多P视频链接，即可一键按合集整理批量下载。",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -361,7 +365,7 @@ fun LibraryScreen(
                             style = MaterialTheme.typography.titleMedium,
                         )
                         Text(
-                            "在抖音中点「分享 → 枕边声」，或在上方粘贴链接，即可一键抽取无损音频睡前收听。",
+                            "在抖音或哔哩哔哩中点「分享 → 枕边声」，或在上方粘贴链接，即可一键抽取无损音频睡前收听。",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )

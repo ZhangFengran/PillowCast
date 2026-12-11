@@ -42,6 +42,7 @@ import io.github.zhangfengran.pillowcast.core.model.PlaybackSpeedPresets
 import io.github.zhangfengran.pillowcast.core.model.SleepTimerMode
 import io.github.zhangfengran.pillowcast.core.model.SleepTimerState
 import io.github.zhangfengran.pillowcast.core.model.Track
+import io.github.zhangfengran.pillowcast.parser.PlatformLinkDetector
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -187,6 +188,38 @@ class PlaybackController @Inject constructor(
                 }
             }
         }
+        // Keep in-memory currentTrack & queue synced when an online-only track finishes downloading to local
+        scope.launch {
+            trackDao.observeAllTracks().collect { allTracks ->
+                val current = _uiState.value.currentTrack ?: return@collect
+                val byId = allTracks.associateBy { it.track.id }
+                val updatedCurrent = byId[current.id]?.toDomain()
+                var queueChanged = false
+                val updatedQueue = currentQueue.map { item ->
+                    val latest = byId[item.id]?.toDomain()
+                    if (latest != null && (latest.isOnlineOnly != item.isOnlineOnly || latest.localPath != item.localPath || latest.collectionId != item.collectionId)) {
+                        queueChanged = true
+                        latest
+                    } else {
+                        item
+                    }
+                }
+                val currentChanged = updatedCurrent != null && (
+                    updatedCurrent.isOnlineOnly != current.isOnlineOnly ||
+                        updatedCurrent.localPath != current.localPath ||
+                        updatedCurrent.collectionId != current.collectionId
+                    )
+                if (queueChanged || currentChanged) {
+                    currentQueue = updatedQueue
+                    _uiState.update { state ->
+                        state.copy(
+                            currentTrack = if (currentChanged) updatedCurrent else state.currentTrack,
+                            queue = updatedQueue,
+                        )
+                    }
+                }
+            }
+        }
     }
 
     fun isOnMeteredMobileNetwork(): Boolean {
@@ -268,7 +301,10 @@ class PlaybackController @Inject constructor(
                 id = video.awemeId,
                 collectionId = existing?.collectionId,
                 episodeNumber = video.mixInfo?.currentEpisode,
-                title = FileNameSanitizer.sanitize(video.title, fallback = "抖音音频"),
+                title = FileNameSanitizer.sanitize(
+                    video.title,
+                    fallback = PlatformLinkDetector.defaultAudioTitle(video.awemeId),
+                ),
                 author = video.author,
                 coverUrl = video.coverUrl,
                 durationMs = video.durationMs,
@@ -463,11 +499,13 @@ class PlaybackController @Inject constructor(
                 audioOnlyUrl = if (resolved?.isAudioOnly == true && !resolved.isBackgroundMusicOnly) resolved.url else null,
                 videoUrl = if (resolved?.isAudioOnly == false) resolved.url else null,
                 fallbackMusicUrl = if (resolved?.isBackgroundMusicOnly == true) resolved.url else null,
+                requestHeaders = resolved?.requestHeaders.orEmpty(),
             )
             val queued = downloadQueueManager.enqueueSingleVideo(
                 video = video,
                 collectionId = track.collectionId,
                 collectionName = colName,
+                episodeNumber = track.episodeNumber,
             )
             if (queued) {
                 showTransientNotice("已加入转存任务（优先复用播放缓存）")
@@ -644,7 +682,7 @@ class PlaybackController @Inject constructor(
             delay(2_500L)
             runCatching {
                 val stream = onlineStreamResolver.resolve(nextTrack.id)
-                onlineCacheManager.precacheTrack(nextTrack.id, stream.url)
+                onlineCacheManager.precacheTrack(nextTrack.id, stream.url, stream.requestHeaders)
             }
         }
     }

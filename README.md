@@ -1,11 +1,11 @@
 # 枕边声 (PillowCast)
 
-> 把抖音里的声音带到枕边——音频下载、合集整理、在线直听、息屏助眠播放。
+> 把抖音与哔哩哔哩里的声音带到枕边——音频下载、合集整理、在线直听、息屏助眠播放。
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 [![Platform: Android](https://img.shields.io/badge/Platform-Android%208.0%2B-green.svg)](#构建与运行)
 
-**枕边声 (PillowCast)** 是一款完全免费、开源、无广告、无后端服务器的 Android 原生音频提取与助眠播放器。通过分享链接即可将抖音单条视频或完整合集（小说、评书、历史故事、播客、助眠白噪音等）提取为无损 `.m4a` 音频或直接在线收听，并围绕睡前息屏听书场景进行了深度打磨。
+**枕边声 (PillowCast)** 是一款完全免费、开源、无广告、无后端服务器的 Android 原生音频提取与助眠播放器。通过分享链接即可将**抖音**或**哔哩哔哩（B 站）**的单条视频、多 P 稿件或完整合集（小说、评书、历史故事、相声、播客、助眠白噪音等）提取为无损 `.m4a` 音频或直接在线收听，并围绕睡前息屏听书场景进行了深度打磨。
 
 > 当前 v1.0.0 版本专注**通过分享链接获取内容**（系统分享菜单 / 首页粘贴 / 剪贴板自动识别），免登录即可使用，不内置浏览发现页。
 
@@ -13,10 +13,12 @@
 
 ## 核心特性
 
-### 1. 链接获取与解析
-- **系统分享直达**：在抖音中点击「分享 → 枕边声」，呼出透明底部弹窗即时解析，无需切出当前浏览流。
-- **首页粘贴与剪贴板识别**：支持直接粘贴含中文口令的分享文案；回到应用前台时自动识别剪贴板链接（适配 Android 10+ 隐私限制，可在设置中开关）。
-- **多策略本地解析**：支持单条视频与合集（Mix）完整目录解析，内置匿名分享页解析、隐藏 WebView 兜底解析，同时预留自建 `Douyin_TikTok_Download_API` 服务地址配置。
+### 1. 链接获取与双平台解析
+- **系统分享直达**：在抖音或哔哩哔哩中点击「分享 → 枕边声」，呼出透明底部弹窗即时解析，无需切出当前浏览流。
+- **首页粘贴与剪贴板识别**：支持直接粘贴含中文口令的分享文案、`b23.tv` 短链或裸 `BV` 号；回到应用前台时自动识别剪贴板链接（适配 Android 10+ 隐私限制，可在设置中开关）。
+- **抖音与哔哩哔哩全场景支持**：
+  - **抖音**：单条视频/图文与合集（Mix）完整目录解析，内置匿名分享页解析、隐藏 WebView 兜底解析，同时预留自建 `Douyin_TikTok_Download_API` 服务地址配置；
+  - **哔哩哔哩**：支持 `b23.tv` 短链、`BV`/`av` 单视频、多 P 视频（自动识别全部 `分P` 供选集或整套下载）、UP 主合集（`ugc_season`）与系列（`series`），内置匿名 `buvid3` 会话与 WBI 签名，优先直取 DASH 192kbps 高音质独立音频流并无损重封装为标准 `.m4a`。
 
 ### 2. 无损音轨抽取与合集批量下载
 - **原生无损抽取**：采用 Android 原生 `MediaExtractor` + `MediaMuxer` 直接抽取 AAC 音轨封装为 `.m4a`，不引入 FFmpeg、不重编码、保留完整人声；图文/无视频作品自动兜底提取背景音乐并提示。
@@ -47,7 +49,7 @@
 ## 快速上手
 
 1. 前往 [GitHub Releases](https://github.com/ZhangFengran/PillowCast/releases) 下载最新 APK 并安装（要求 Android 8.0 / API 26 及以上）。
-2. 打开抖音，找到想听的视频或合集：
+2. 打开抖音或哔哩哔哩，找到想听的视频、多 P 稿件或合集：
    - **方式 A**：点击「分享 → 更多 → 枕边声」，在底部弹窗直接点击「在线听」或「下载音频 / 批量选集下载」；
    - **方式 B**：复制分享链接后打开「枕边声」，点击顶部自动识别横幅或粘贴到输入框解析。
 3. 首次使用建议在 **设置 → 息屏防杀后台与电池优化引导** 中关闭系统省电限制，确保锁屏长听不断播。
@@ -99,6 +101,8 @@
 - [AndroidX Media3](https://github.com/androidx/media) (Apache-2.0)
 - [Douyin_TikTok_Download_API](https://github.com/Evil0ctal/Douyin_TikTok_Download_API) (Apache-2.0)
 - [DouK-Downloader](https://github.com/JoeanAmier/TikTokDownloader) (GPL-3.0)
+- [bilibili-API-collect](https://github.com/SocialSisterYi/bilibili-API-collect) (CC BY-NC 4.0，接口与 WBI 签名文档参考)
+- [yt-dlp](https://github.com/yt-dlp/yt-dlp) (Unlicense)
 - [AntennaPod](https://github.com/AntennaPod/AntennaPod) (GPL-3.0)
 - [Voice](https://github.com/PaulWoitaschek/Voice) (GPL-3.0)
 - [Seal](https://github.com/JunkFood02/Seal) (GPL-3.0)
@@ -111,7 +115,7 @@
 - 本项目仅供**个人学习与研究使用**，下载内容仅限个人离线收听；
 - 下载内容的版权归原作者及平台所有，**禁止用于任何商业用途或二次传播**；
 - 使用者应遵守相关平台用户协议及当地法律法规，因使用本项目产生的一切后果由使用者自行承担；
-- 本项目与抖音（Douyin / ByteDance）无任何隶属或合作关系；
+- 本项目与抖音（Douyin / ByteDance）及哔哩哔哩（Bilibili）无任何隶属或合作关系；
 - 若相关权利人认为本项目存在侵权，请通过 GitHub Issue 联系，确认后立即处理。
 
 ## 开源许可

@@ -53,7 +53,7 @@ import androidx.lifecycle.lifecycleScope
 import dagger.hilt.android.AndroidEntryPoint
 import io.github.zhangfengran.pillowcast.core.datastore.SettingsRepository
 import io.github.zhangfengran.pillowcast.core.media.player.PlaybackController
-import io.github.zhangfengran.pillowcast.parser.LinkExtractor
+import io.github.zhangfengran.pillowcast.parser.PlatformLinkDetector
 import io.github.zhangfengran.pillowcast.ui.downloads.DownloadsScreen
 import io.github.zhangfengran.pillowcast.ui.library.CollectionDetailScreen
 import io.github.zhangfengran.pillowcast.ui.library.LibraryScreen
@@ -129,9 +129,9 @@ class MainActivity : ComponentActivity() {
         if (!cm.hasPrimaryClip()) return
         val text = cm.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString().orEmpty().trim()
         if (text.isBlank()) return
-        val extracted = LinkExtractor.extract(text) ?: return
-        if (extracted.rawUrl == lastHandledClipboardUrl) return
-        lastHandledClipboardUrl = extracted.rawUrl
+        val detected = PlatformLinkDetector.detect(text) ?: return
+        if (detected.rawUrl == lastHandledClipboardUrl) return
+        lastHandledClipboardUrl = detected.rawUrl
         detectedClipboardFlow.value = text
     }
 

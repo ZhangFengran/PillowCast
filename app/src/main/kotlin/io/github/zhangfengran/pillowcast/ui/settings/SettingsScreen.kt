@@ -107,7 +107,7 @@ fun SettingsScreen(
             item {
                 SettingSwitchRow(
                     title = "剪贴板自动检测",
-                    subtitle = "回到应用时自动识别剪贴板里的抖音链接并弹出提示条",
+                    subtitle = "回到应用时自动识别剪贴板里的抖音或哔哩哔哩链接并弹出提示条",
                     checked = settings.clipboardAutoDetectEnabled,
                     onCheckedChange = viewModel::setClipboardAutoDetectEnabled,
                 )
@@ -569,7 +569,7 @@ fun SettingsScreen(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        "可选：填写自建 Douyin_TikTok_Download_API 服务地址（如 https://api.example.com）。留空则使用默认本地解析。",
+                        "可选：填写自建 Douyin_TikTok_Download_API 服务地址（如 https://api.example.com，用于抖音解析；哔哩哔哩始终使用内置直连解析）。留空则使用默认本地解析。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -628,6 +628,8 @@ fun SettingsScreen(
                     • OkHttp & Coil 3 (Apache-2.0)
                     • Douyin_TikTok_Download_API (Apache-2.0)
                     • DouK-Downloader (GPL-3.0)
+                    • bilibili-API-collect（哔哩哔哩接口与 WBI 签名规范参考）
+                    • yt-dlp (Unlicense)
                     • AntennaPod & Voice (GPL-3.0)
                     • Seal & NewPipe (GPL-3.0)
                     • Don't kill my app!（保活引导思路）

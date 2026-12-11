@@ -22,6 +22,7 @@ data class ResolvedStream(
     val url: String,
     val isAudioOnly: Boolean,
     val isBackgroundMusicOnly: Boolean,
+    val requestHeaders: Map<String, String> = emptyMap(),
     val resolvedAtMs: Long = System.currentTimeMillis(),
 )
 
@@ -67,18 +68,21 @@ class OnlineStreamResolver @Inject constructor(
                 url = video.audioOnlyUrl!!,
                 isAudioOnly = true,
                 isBackgroundMusicOnly = false,
+                requestHeaders = video.requestHeaders,
             )
             !video.videoUrl.isNullOrBlank() -> ResolvedStream(
                 awemeId = video.awemeId,
                 url = video.videoUrl!!,
                 isAudioOnly = false,
                 isBackgroundMusicOnly = false,
+                requestHeaders = video.requestHeaders,
             )
             !video.fallbackMusicUrl.isNullOrBlank() -> ResolvedStream(
                 awemeId = video.awemeId,
                 url = video.fallbackMusicUrl!!,
                 isAudioOnly = true,
                 isBackgroundMusicOnly = true,
+                requestHeaders = video.requestHeaders,
             )
             else -> null
         }

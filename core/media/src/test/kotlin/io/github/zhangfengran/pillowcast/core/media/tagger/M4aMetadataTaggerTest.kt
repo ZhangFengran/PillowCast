@@ -11,10 +11,13 @@
 package io.github.zhangfengran.pillowcast.core.media.tagger
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
@@ -68,6 +71,36 @@ class M4aMetadataTaggerTest {
         // stco box header: [4 size][4 "stco"][4 version/flags][4 count][4 offset]
         val newChunkOffset = ByteBuffer.wrap(tagged, stcoIdx + 12, 4).order(ByteOrder.BIG_ENDIAN).int
         assertEquals(originalChunkOffset + delta, newChunkOffset)
+    }
+
+    @Test
+    fun `detects fragmented DASH m4s and safely skips un-remuxed metadata injection`() {
+        val fmp4Bytes = ByteArrayOutputStream().apply {
+            write(box("ftyp", "iso5".toByteArray() + ByteArray(8)))
+            write(box("moov", ByteArray(16)))
+            write(box("sidx", ByteArray(16)))
+            write(box("moof", ByteArray(16)))
+            write(box("mdat", ByteArray(32) { 0x22 }))
+        }.toByteArray()
+
+        val tempFmp4 = File.createTempFile("bili_dash_", ".m4s")
+        val tempStd = File.createTempFile("std_audio_", ".m4a")
+        try {
+            tempFmp4.writeBytes(fmp4Bytes)
+            tempStd.writeBytes(buildMinimalMp4(moovFirst = true))
+
+            assertTrue(tagger.isFragmentedMp4(tempFmp4))
+            assertFalse(tagger.isFragmentedMp4(tempStd))
+            assertNull(
+                tagger.injectMetadata(
+                    fmp4Bytes,
+                    AudioMetadataTags(title = "B站音频", artist = "UP主"),
+                ),
+            )
+        } finally {
+            tempFmp4.delete()
+            tempStd.delete()
+        }
     }
 
     private fun buildMinimalMp4(moovFirst: Boolean, stcoOffset: Int = 64): ByteArray {

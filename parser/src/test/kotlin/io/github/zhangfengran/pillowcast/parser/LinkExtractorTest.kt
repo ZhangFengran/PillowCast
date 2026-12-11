@@ -50,6 +50,9 @@ class LinkExtractorTest {
         val mix = LinkExtractor.extract("https://www.douyin.com/collection/7223344556677889900")
         assertEquals("7223344556677889900", (mix as ParsedLink.CollectionLink).mixId)
 
+        val mixWithModal = LinkExtractor.extract("https://www.douyin.com/collection/7672267556799678464?modal_id=7234452661888683325")
+        assertEquals("7672267556799678464", (mixWithModal as ParsedLink.CollectionLink).mixId)
+
         val user = LinkExtractor.extract("https://www.douyin.com/user/MS4wLjABAAAA_test_uid")
         assertEquals("MS4wLjABAAAA_test_uid", (user as ParsedLink.UserLink).secUid)
     }

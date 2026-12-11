@@ -130,10 +130,17 @@ fun ParseResultBottomSheet(
                     }
 
                     state.video.mixInfo?.let { mix ->
+                        val isMultiPart = mix.mixId.startsWith("bili_parts_")
                         val epInfo = buildString {
-                            append("该视频属于合集《${mix.name}》")
-                            if (mix.currentEpisode != null) append(" 第 ${mix.currentEpisode} 集")
-                            if (mix.totalEpisodes != null) append(" / 共 ${mix.totalEpisodes} 集")
+                            if (isMultiPart) {
+                                append("该视频为多P稿件《${mix.name}》")
+                                if (mix.currentEpisode != null) append(" 第 ${mix.currentEpisode} P")
+                                if (mix.totalEpisodes != null) append(" / 共 ${mix.totalEpisodes} P")
+                            } else {
+                                append("该视频属于合集《${mix.name}》")
+                                if (mix.currentEpisode != null) append(" 第 ${mix.currentEpisode} 集")
+                                if (mix.totalEpisodes != null) append(" / 共 ${mix.totalEpisodes} 集")
+                            }
                         }
                         Surface(
                             color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f),
@@ -396,7 +403,7 @@ fun ParseResultBottomSheet(
             onDismissRequest = onDismissMobileData,
             title = { Text("移动网络流量提醒") },
             text = {
-                Text("当前正在使用移动数据网络。多数抖音作品没有独立音频流，在线听可能会拉取完整视频数据（流量约为纯音频的 5～10 倍）。你也可以在设置中开启「仅 Wi-Fi 在线听」。")
+                Text("当前正在使用移动数据网络。多数抖音作品没有独立音频流，在线听可能会拉取完整视频数据（哔哩哔哩作品将优先使用独立音频流）。你也可以在设置中开启「仅 Wi-Fi 在线听」。")
             },
             confirmButton = {
                 TextButton(onClick = onConfirmMobileData) { Text("继续在线听") }

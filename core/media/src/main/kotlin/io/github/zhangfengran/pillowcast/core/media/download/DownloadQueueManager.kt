@@ -28,6 +28,7 @@ import io.github.zhangfengran.pillowcast.core.model.FileNameSanitizer
 import io.github.zhangfengran.pillowcast.core.model.ParsedMix
 import io.github.zhangfengran.pillowcast.core.model.ParsedVideo
 import io.github.zhangfengran.pillowcast.parser.DouyinParser
+import io.github.zhangfengran.pillowcast.parser.PlatformLinkDetector
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -136,7 +137,7 @@ class DownloadQueueManager @Inject constructor(
                     title = ep.title,
                     author = ep.author,
                     coverUrl = ep.coverUrl ?: mix.coverUrl,
-                    sourceUrl = "https://www.douyin.com/video/${ep.awemeId}",
+                    sourceUrl = PlatformLinkDetector.buildCanonicalVideoUrl(ep.awemeId),
                     status = DownloadStatus.QUEUED.name,
                     progress = 0f,
                     createdAt = now + idx,
@@ -158,6 +159,7 @@ class DownloadQueueManager @Inject constructor(
         sourceUrl: String = "",
         collectionId: String? = null,
         collectionName: String? = null,
+        episodeNumber: Int? = null,
     ): Boolean {
         if (trackDao.existsDownloaded(video.awemeId)) return false
         if (downloadTaskDao.hasActiveTaskForTrack(video.awemeId)) return false
@@ -168,11 +170,11 @@ class DownloadQueueManager @Inject constructor(
                 trackId = video.awemeId,
                 collectionId = collectionId,
                 collectionName = collectionName,
-                episodeNumber = video.mixInfo?.currentEpisode,
+                episodeNumber = episodeNumber ?: video.mixInfo?.currentEpisode,
                 title = video.title,
                 author = video.author,
                 coverUrl = video.coverUrl,
-                sourceUrl = sourceUrl.ifBlank { "https://www.douyin.com/video/${video.awemeId}" },
+                sourceUrl = sourceUrl.ifBlank { PlatformLinkDetector.buildCanonicalVideoUrl(video.awemeId) },
                 status = DownloadStatus.QUEUED.name,
                 progress = 0f,
             ),

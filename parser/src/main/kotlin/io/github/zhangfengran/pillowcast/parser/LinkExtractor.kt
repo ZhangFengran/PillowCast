@@ -23,6 +23,7 @@ object LinkExtractor {
     private val COLLECTION_PATH_REGEX = Regex("""/(?:collection|share/mix/detail)/(\d+)""")
     private val USER_PATH_REGEX = Regex("""/user/([^/?#]+)""")
     private val MODAL_ID_REGEX = Regex("""(?:^|&)modal_id=(\d+)""")
+    private val MIX_QUERY_ID_REGEX = Regex("""(?:^|&)(?:mix_id|collection_id)=(\d+)""")
 
     /**
      * Extracts the first Douyin URL from arbitrary share text (which may contain emojis,
@@ -49,6 +50,16 @@ object LinkExtractor {
         val path = uri.path.orEmpty()
         val query = uri.rawQuery.orEmpty()
 
+        // Prefer explicit collection paths or mix query parameters over modal_id so desktop URLs
+        // like `/collection/{mixId}?modal_id={awemeId}` are recognized as the collection.
+        COLLECTION_PATH_REGEX.find(path)?.groupValues?.getOrNull(1)?.let { mixId ->
+            return ParsedLink.CollectionLink(url, mixId)
+        }
+
+        MIX_QUERY_ID_REGEX.find(query)?.groupValues?.getOrNull(1)?.let { mixId ->
+            return ParsedLink.CollectionLink(url, mixId)
+        }
+
         MODAL_ID_REGEX.find(query)?.groupValues?.getOrNull(1)?.let { id ->
             return ParsedLink.VideoLink(url, id)
         }
@@ -59,10 +70,6 @@ object LinkExtractor {
 
         NOTE_PATH_REGEX.find(path)?.groupValues?.getOrNull(1)?.let { id ->
             return ParsedLink.NoteLink(url, id)
-        }
-
-        COLLECTION_PATH_REGEX.find(path)?.groupValues?.getOrNull(1)?.let { mixId ->
-            return ParsedLink.CollectionLink(url, mixId)
         }
 
         USER_PATH_REGEX.find(path)?.groupValues?.getOrNull(1)?.let { secUid ->

@@ -20,7 +20,7 @@ sealed class ParserException(
 ) : Exception(message, cause)
 
 class InvalidLinkException(
-    message: String = "未检测到有效的抖音链接，请检查分享文本后重试",
+    message: String = "未检测到有效的抖音或哔哩哔哩链接，请检查分享文本后重试",
 ) : ParserException(message)
 
 class VideoUnavailableException(

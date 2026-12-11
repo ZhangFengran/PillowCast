@@ -10,17 +10,22 @@
 
 package io.github.zhangfengran.pillowcast.di
 
+import android.webkit.CookieManager
 import dagger.Module
 import dagger.Provides
 import dagger.hilt.InstallIn
 import dagger.hilt.components.SingletonComponent
 import io.github.zhangfengran.pillowcast.core.datastore.SecureCookieStorage
 import io.github.zhangfengran.pillowcast.core.datastore.SettingsRepository
+import io.github.zhangfengran.pillowcast.parser.BilibiliParser
+import io.github.zhangfengran.pillowcast.parser.CompositeBilibiliParser
 import io.github.zhangfengran.pillowcast.parser.CompositeDouyinParser
 import io.github.zhangfengran.pillowcast.parser.CustomApiDouyinParser
 import io.github.zhangfengran.pillowcast.parser.DouyinAuthValidator
 import io.github.zhangfengran.pillowcast.parser.DouyinParser
+import io.github.zhangfengran.pillowcast.parser.PlatformRoutingParser
 import io.github.zhangfengran.pillowcast.parser.SharePageDouyinParser
+import io.github.zhangfengran.pillowcast.parser.WebViewBilibiliParser
 import io.github.zhangfengran.pillowcast.parser.WebViewDouyinParser
 import kotlinx.coroutines.flow.first
 import okhttp3.OkHttpClient
@@ -53,6 +58,7 @@ object AppModule {
         settingsRepository: SettingsRepository,
         secureCookieStorage: SecureCookieStorage,
         webViewDouyinParser: WebViewDouyinParser,
+        webViewBilibiliParser: WebViewBilibiliParser,
     ): DouyinParser {
         val shareParser = SharePageDouyinParser(
             httpClient = okHttpClient,
@@ -62,11 +68,32 @@ object AppModule {
             settingsRepository.settings.first().customParserEndpoint
         }
         val customParser = CustomApiDouyinParser(okHttpClient, endpointProvider)
-        return CompositeDouyinParser(
+        val douyinParser = CompositeDouyinParser(
             sharePageParser = shareParser,
             customApiParser = customParser,
             customEndpointProvider = endpointProvider,
             webViewFallbackParser = webViewDouyinParser,
+        )
+        val bilibiliCookieProvider: () -> String? = {
+            runCatching {
+                val cm = CookieManager.getInstance()
+                listOf("https://www.bilibili.com", "https://api.bilibili.com", "https://space.bilibili.com")
+                    .mapNotNull { cm.getCookie(it) }
+                    .joinToString("; ")
+                    .takeIf { it.isNotBlank() }
+            }.getOrNull()
+        }
+        val primaryBilibiliParser = BilibiliParser(
+            httpClient = okHttpClient,
+            externalCookieProvider = bilibiliCookieProvider,
+        )
+        val bilibiliParser = CompositeBilibiliParser(
+            primaryParser = primaryBilibiliParser,
+            webViewFallbackParser = webViewBilibiliParser,
+        )
+        return PlatformRoutingParser(
+            douyinParser = douyinParser,
+            bilibiliParser = bilibiliParser,
         )
     }
 }

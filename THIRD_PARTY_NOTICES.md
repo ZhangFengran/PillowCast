@@ -21,6 +21,7 @@
 - Douyin_TikTok_Download_API (Apache-2.0)
 - DouK-Downloader / TikTokDownloader (GPL-3.0)
 - F2 (Apache-2.0)
+- SocialSisterYi/bilibili-API-collect (CC BY-NC 4.0 — API & WBI signature documentation reference)
 - yt-dlp (Unlicense)
 - AntennaPod (GPL-3.0)
 - Voice (GPL-3.0)

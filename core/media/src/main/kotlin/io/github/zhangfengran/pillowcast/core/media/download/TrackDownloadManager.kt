@@ -28,6 +28,7 @@ import io.github.zhangfengran.pillowcast.core.model.DownloadStatus
 import io.github.zhangfengran.pillowcast.core.model.FileNameSanitizer
 import io.github.zhangfengran.pillowcast.core.model.ParsedVideo
 import io.github.zhangfengran.pillowcast.core.model.Track
+import io.github.zhangfengran.pillowcast.parser.PlatformLinkDetector
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.first
@@ -90,7 +91,7 @@ class TrackDownloadManager @Inject constructor(
                 title = video.title,
                 author = video.author,
                 coverUrl = video.coverUrl,
-                sourceUrl = sourceUrl.ifBlank { "https://www.douyin.com/video/${video.awemeId}" },
+                sourceUrl = sourceUrl.ifBlank { PlatformLinkDetector.buildCanonicalVideoUrl(video.awemeId) },
                 status = DownloadStatus.DOWNLOADING.name,
                 progress = 0f,
             ),
@@ -109,14 +110,43 @@ class TrackDownloadManager @Inject constructor(
 
             when {
                 !video.audioOnlyUrl.isNullOrBlank() -> {
-                    downloadToFile(
-                        url = video.audioOnlyUrl!!,
-                        headers = video.requestHeaders,
-                        dest = tempAudioFile,
-                    ) { p ->
-                        updateTask(taskId, DownloadStatus.DOWNLOADING, p * 0.92f, onProgress)
+                    // Reuse complete SimpleCache entry when converting an online-listened audio stream (e.g. Bilibili DASH) to local
+                    val reusedCache = onlineCacheManager.exportCompleteCacheIfAvailable(video.awemeId, tempDownloadFile)
+                    if (reusedCache) {
+                        updateTask(taskId, DownloadStatus.DOWNLOADING, 0.80f, onProgress)
+                    } else {
+                        downloadToFile(
+                            url = video.audioOnlyUrl!!,
+                            headers = video.requestHeaders,
+                            dest = tempDownloadFile,
+                        ) { p ->
+                            updateTask(taskId, DownloadStatus.DOWNLOADING, p * 0.80f, onProgress)
+                        }
                     }
-                    finalAudioFile = tempAudioFile
+                    if (metadataTagger.isFragmentedMp4(tempDownloadFile)) {
+                        // Remux DASH fragmented `.m4s` into a standard non-fragmented `.m4a` container losslessly
+                        updateTask(taskId, DownloadStatus.EXTRACTING, 0.82f, onProgress)
+                        val remuxed = runCatching {
+                            audioExtractor.extractToM4a(
+                                inputVideoFile = tempDownloadFile,
+                                outputM4aFile = tempAudioFile,
+                            ) { p ->
+                                updateTask(taskId, DownloadStatus.EXTRACTING, 0.82f + p * 0.12f, onProgress)
+                            }
+                        }.getOrNull()
+                        if (remuxed != null) {
+                            if (actualDurationMs <= 0L && remuxed.durationMs > 0L) {
+                                actualDurationMs = remuxed.durationMs
+                            }
+                            finalAudioFile = remuxed.outputFile
+                        } else {
+                            tempDownloadFile.copyTo(tempAudioFile, overwrite = true)
+                            finalAudioFile = tempAudioFile
+                        }
+                    } else {
+                        tempDownloadFile.copyTo(tempAudioFile, overwrite = true)
+                        finalAudioFile = tempAudioFile
+                    }
                     extension = "m4a"
                     mimeType = "audio/mp4"
                     isBgmOnly = false
@@ -171,7 +201,10 @@ class TrackDownloadManager @Inject constructor(
                 else -> throw IOException("没有可用的音频或视频下载地址")
             }
 
-            val cleanTitle = FileNameSanitizer.sanitize(video.title, fallback = "抖音音频")
+            val cleanTitle = FileNameSanitizer.sanitize(
+                video.title,
+                fallback = PlatformLinkDetector.defaultAudioTitle(video.awemeId),
+            )
             val resolvedCollectionName = collectionName?.takeIf { it.isNotBlank() }
                 ?: collectionId?.let { collectionDao.getById(it)?.name }
 
@@ -229,19 +262,21 @@ class TrackDownloadManager @Inject constructor(
                 finalAudioFile.delete()
             }
 
+            val existingTrack = trackDao.getTrackById(video.awemeId)?.track
             val entity = TrackEntity(
                 id = video.awemeId,
-                collectionId = collectionId,
-                episodeNumber = episodeNumber,
+                collectionId = collectionId ?: existingTrack?.collectionId,
+                episodeNumber = episodeNumber ?: existingTrack?.episodeNumber,
                 title = cleanTitle,
                 author = video.author,
-                coverUrl = video.coverUrl,
-                durationMs = actualDurationMs,
+                coverUrl = video.coverUrl ?: existingTrack?.coverUrl,
+                durationMs = if (actualDurationMs > 0L) actualDurationMs else (existingTrack?.durationMs ?: 0L),
                 localPath = stored.uriOrPath,
                 fileSizeBytes = stored.fileSizeBytes,
                 downloadedAt = System.currentTimeMillis(),
-                isCompleted = false,
+                isCompleted = existingTrack?.isCompleted ?: false,
                 isBackgroundMusicOnly = isBgmOnly,
+                isOnlineOnly = false,
             )
             trackDao.upsert(entity)
             downloadTaskDao.updateState(taskId, DownloadStatus.COMPLETED.name, 1f, null)

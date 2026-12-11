@@ -10,6 +10,7 @@
 
 package io.github.zhangfengran.pillowcast.parser
 
+import io.github.zhangfengran.pillowcast.core.model.MixSummary
 import io.github.zhangfengran.pillowcast.core.model.ParseResult
 import io.github.zhangfengran.pillowcast.core.model.ParsedLink
 import io.github.zhangfengran.pillowcast.core.model.ParsedMix
@@ -59,8 +60,8 @@ class SharePageDouyinParser(
     ): ParseResult {
         val resolved = resolveInputLink(rawInput)
         return when (resolved) {
-            is ParsedLink.VideoLink -> ParseResult.SingleVideo(parseVideo(resolved.awemeId, isNote = false))
-            is ParsedLink.NoteLink -> ParseResult.SingleVideo(parseVideo(resolved.awemeId, isNote = true))
+            is ParsedLink.VideoLink -> ParseResult.SingleVideo(parseVideoInternal(resolved.awemeId, isNote = false, discoverAuthorMix = true))
+            is ParsedLink.NoteLink -> ParseResult.SingleVideo(parseVideoInternal(resolved.awemeId, isNote = true, discoverAuthorMix = true))
             is ParsedLink.CollectionLink -> ParseResult.Mix(parseMix(resolved.mixId, onMixProgress))
             is ParsedLink.UserLink -> throw UnsupportedLinkException("暂不支持直接解析作者主页，请分享具体视频或合集链接")
             is ParsedLink.ShortLink -> throw InvalidLinkException("短链接重定向后仍无法识别作品或合集 ID")
@@ -83,7 +84,14 @@ class SharePageDouyinParser(
         }
     }
 
-    override suspend fun parseVideo(awemeId: String, isNote: Boolean): ParsedVideo = withContext(Dispatchers.IO) {
+    override suspend fun parseVideo(awemeId: String, isNote: Boolean): ParsedVideo =
+        parseVideoInternal(awemeId = awemeId, isNote = isNote, discoverAuthorMix = false)
+
+    internal suspend fun parseVideoInternal(
+        awemeId: String,
+        isNote: Boolean,
+        discoverAuthorMix: Boolean,
+    ): ParsedVideo = withContext(Dispatchers.IO) {
         val pathSegment = if (isNote) "note" else "video"
         val shareUrl = "${shareBaseUrl.trimEnd('/')}/share/$pathSegment/$awemeId/"
 
@@ -95,12 +103,33 @@ class SharePageDouyinParser(
                 if (root != null) {
                     val item = AwemeJsonParser.findAwemeItemRecursive(root)
                     if (item != null) {
-                        return@withContext AwemeJsonParser.parseAwemeItem(
+                        val parsed = AwemeJsonParser.parseAwemeItem(
                             item = item,
                             fallbackAwemeId = awemeId,
                             isNoteHint = isNote,
                             requestHeaders = AwemeJsonParser.defaultRequestHeaders(),
                         )
+                        if (parsed.mixInfo != null || !discoverAuthorMix) {
+                            return@withContext parsed
+                        }
+                        // Best-effort lookup when Douyin's anonymous mobile SSR strips `mix_info`
+                        val secUid = item["author"]?.asObjectOrNull()?.stringField("sec_uid")
+                        val discoveredMix = if (!secUid.isNullOrBlank()) {
+                            runCatching {
+                                lookupAuthorMixForAweme(
+                                    secUid = secUid,
+                                    targetAwemeId = parsed.awemeId,
+                                    referer = shareUrl,
+                                )
+                            }.getOrNull()
+                        } else {
+                            null
+                        }
+                        return@withContext if (discoveredMix != null) {
+                            parsed.copy(mixInfo = discoveredMix)
+                        } else {
+                            parsed
+                        }
                     }
                     if (AwemeJsonParser.hasFilteredVideoRecursive(root)) {
                         throw VideoUnavailableException("该作品已被作者删除、设为私密或已下架")
@@ -204,6 +233,52 @@ class SharePageDouyinParser(
             totalEpisodes = totalEpisodes,
             rawEpisodes = allEpisodes,
         )
+    }
+
+    private fun lookupAuthorMixForAweme(
+        secUid: String,
+        targetAwemeId: String,
+        referer: String,
+    ): MixSummary? {
+        val base = shareBaseUrl.trimEnd('/')
+        val listBody = fetchText(
+            url = "$base/aweme/v1/mix/list/?sec_user_id=$secUid&count=20&cursor=0&aid=1128",
+            referer = referer,
+        )
+        if (listBody.isBlank()) return null
+        val root = runCatching { json.parseToJsonElement(listBody).jsonObject }.getOrNull() ?: return null
+        val mixInfos = root["mix_infos"]?.asArrayOrNull() ?: return null
+        if (mixInfos.isEmpty()) return null
+
+        // Check up to the first 3 public mixes of this author to see if one contains `targetAwemeId`
+        for (elem in mixInfos.take(3)) {
+            val mixObj = elem.asObjectOrNull() ?: continue
+            val mixId = mixObj.stringField("mix_id")?.ifBlank { null } ?: continue
+            val mixName = mixObj.stringField("mix_name")?.ifBlank { null } ?: continue
+            val coverUrl = mixObj["cover_url"]?.asObjectOrNull()?.firstUrl()
+            val statis = mixObj["statis"]?.asObjectOrNull()
+            val totalEp = statis?.get("updated_to_episode")?.asIntOrNull()
+
+            val pageBody = runCatching {
+                fetchText(
+                    url = "$base/aweme/v1/mix/aweme/?mix_id=$mixId&count=20&cursor=0&aid=1128",
+                    referer = "$base/share/mix/detail/$mixId/",
+                )
+            }.getOrNull() ?: continue
+
+            val page = AwemeJsonParser.parseMixPage(pageBody, fallbackMixId = mixId) ?: continue
+            val matched = page.episodes.firstOrNull { it.awemeId == targetAwemeId }
+            if (matched != null) {
+                return MixSummary(
+                    mixId = mixId,
+                    name = mixName,
+                    currentEpisode = matched.mixInfo?.currentEpisode,
+                    totalEpisodes = totalEp ?: page.totalEpisodes ?: page.episodes.size,
+                    coverUrl = coverUrl ?: page.coverUrl,
+                )
+            }
+        }
+        return null
     }
 
     private suspend fun resolveShortLink(shortUrl: String): ParsedLink = withContext(Dispatchers.IO) {
@@ -470,8 +545,8 @@ class CompositeDouyinParser(
     ): ParseResult {
         val resolved = sharePageParser.resolveInputLink(rawInput)
         return when (resolved) {
-            is ParsedLink.VideoLink -> ParseResult.SingleVideo(parseVideo(resolved.awemeId, isNote = false))
-            is ParsedLink.NoteLink -> ParseResult.SingleVideo(parseVideo(resolved.awemeId, isNote = true))
+            is ParsedLink.VideoLink -> ParseResult.SingleVideo(parseVideoWithOptionalMix(resolved.awemeId, isNote = false, discoverAuthorMix = true))
+            is ParsedLink.NoteLink -> ParseResult.SingleVideo(parseVideoWithOptionalMix(resolved.awemeId, isNote = true, discoverAuthorMix = true))
             is ParsedLink.CollectionLink -> ParseResult.Mix(parseMix(resolved.mixId, onMixProgress))
             is ParsedLink.UserLink -> throw UnsupportedLinkException("暂不支持直接解析作者主页，请分享具体视频或合集链接")
             is ParsedLink.ShortLink -> throw InvalidLinkException("短链接重定向后仍无法识别作品 ID")
@@ -486,14 +561,23 @@ class CompositeDouyinParser(
         }
     }
 
-    override suspend fun parseVideo(awemeId: String, isNote: Boolean): ParsedVideo {
+    override suspend fun parseVideo(awemeId: String, isNote: Boolean): ParsedVideo =
+        parseVideoWithOptionalMix(awemeId = awemeId, isNote = isNote, discoverAuthorMix = false)
+
+    private suspend fun parseVideoWithOptionalMix(
+        awemeId: String,
+        isNote: Boolean,
+        discoverAuthorMix: Boolean,
+    ): ParsedVideo {
         val customEndpoint = customEndpointProvider().trim()
         if (customEndpoint.isNotBlank()) {
             val customResult = runCatching { customApiParser.parseVideo(awemeId, isNote) }
             if (customResult.isSuccess) return customResult.getOrThrow()
         }
 
-        val ssrResult = runCatching { sharePageParser.parseVideo(awemeId, isNote) }
+        val ssrResult = runCatching {
+            sharePageParser.parseVideoInternal(awemeId, isNote, discoverAuthorMix = discoverAuthorMix)
+        }
         if (ssrResult.isSuccess) return ssrResult.getOrThrow()
 
         val firstError = ssrResult.exceptionOrNull()

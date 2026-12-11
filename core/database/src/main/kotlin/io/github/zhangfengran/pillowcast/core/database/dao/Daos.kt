@@ -15,6 +15,7 @@ import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Transaction
+import androidx.room.Upsert
 import io.github.zhangfengran.pillowcast.core.database.entity.CollectionEntity
 import io.github.zhangfengran.pillowcast.core.database.entity.CollectionWithTracks
 import io.github.zhangfengran.pillowcast.core.database.entity.DownloadTaskEntity
@@ -62,7 +63,12 @@ interface TrackDao {
     @Query("SELECT EXISTS(SELECT 1 FROM tracks WHERE id = :trackId)")
     suspend fun exists(trackId: String): Boolean
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    /**
+     * Uses Room `@Upsert` (INSERT or in-place UPDATE) instead of `OnConflictStrategy.REPLACE`
+     * so upgrading an online-only track to a local download NEVER fires SQLite `ON DELETE CASCADE`
+     * on `playlist_items` (favorites / custom playlists) or `playback_progress`.
+     */
+    @Upsert
     suspend fun upsert(track: TrackEntity)
 
     @Insert(onConflict = OnConflictStrategy.IGNORE)
@@ -92,7 +98,7 @@ interface TrackDao {
 
 @Dao
 interface PlaybackProgressDao {
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun upsert(progress: PlaybackProgressEntity)
 
     @Query("SELECT * FROM playback_progress WHERE track_id = :trackId LIMIT 1")
@@ -121,7 +127,7 @@ interface CollectionDao {
     @Query("SELECT * FROM collections WHERE is_subscribed = 1")
     suspend fun getSubscribedCollections(): List<CollectionEntity>
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun upsert(collection: CollectionEntity)
 
     @Query("SELECT * FROM collections WHERE id = :collectionId LIMIT 1")

@@ -50,8 +50,44 @@ class M4aMetadataTagger @Inject constructor() {
         }.getOrDefault(false)
     }
 
+    /**
+     * Returns true if [file] is a fragmented MP4 / DASH `.m4s` stream (`moof` or `sidx` top-level box).
+     * Fragmented streams should be remuxed into a standard non-fragmented `.m4a` container first.
+     */
+    fun isFragmentedMp4(file: File): Boolean {
+        if (!file.exists() || file.length() < 16L) return false
+        return runCatching {
+            // Inspect only the first 64 KB (ftyp + moov + sidx/moof header live near the start)
+            val prefixLen = minOf(file.length(), 64L * 1024L).toInt()
+            val prefix = ByteArray(prefixLen)
+            file.inputStream().use { input ->
+                var readTotal = 0
+                while (readTotal < prefixLen) {
+                    val r = input.read(prefix, readTotal, prefixLen - readTotal)
+                    if (r <= 0) break
+                    readTotal += r
+                }
+            }
+            var offset = 0
+            while (offset + 8 <= prefix.size) {
+                val size32 = readIntBE(prefix, offset).toLong() and 0xFFFFFFFFL
+                val type = String(prefix, offset + 4, 4, StandardCharsets.ISO_8859_1)
+                if (type == "moof" || type == "sidx") return@runCatching true
+                val boxSize = when (size32) {
+                    0L -> break
+                    1L -> if (offset + 16 <= prefix.size) readLongBE(prefix, offset + 8) else break
+                    else -> size32
+                }
+                if (boxSize < 8L || offset + boxSize > Int.MAX_VALUE) break
+                offset += boxSize.toInt()
+            }
+            false
+        }.getOrDefault(false)
+    }
+
     internal fun injectMetadata(mp4Bytes: ByteArray, tags: AudioMetadataTags): ByteArray? {
         val topBoxes = parseBoxes(mp4Bytes, 0, mp4Bytes.size)
+        if (topBoxes.any { it.type == "moof" || it.type == "sidx" }) return null
         val moovBox = topBoxes.firstOrNull { it.type == "moov" } ?: return null
         val mdatBox = topBoxes.firstOrNull { it.type == "mdat" }
 
