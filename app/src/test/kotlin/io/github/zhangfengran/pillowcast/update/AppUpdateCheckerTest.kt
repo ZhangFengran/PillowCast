@@ -10,9 +10,16 @@
 
 package io.github.zhangfengran.pillowcast.update
 
+import kotlinx.coroutines.runBlocking
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -31,7 +38,7 @@ class AppUpdateCheckerTest {
     }
 
     @Test
-    fun `parses GitHub latest release json with apk asset`() {
+    fun `parses GitHub latest release json and prefers release apk over debug apk`() {
         val sample = """
             {
               "tag_name": "v1.1.0",
@@ -40,12 +47,16 @@ class AppUpdateCheckerTest {
               "html_url": "https://github.com/ZhangFengran/PillowCast/releases/tag/v1.1.0",
               "assets": [
                 {
-                  "name": "checksums.txt",
-                  "browser_download_url": "https://example.com/checksums.txt"
+                  "name": "PillowCast-debug.apk",
+                  "browser_download_url": "https://example.com/PillowCast-debug.apk"
                 },
                 {
-                  "name": "PillowCast-v1.1.0-release.apk",
-                  "browser_download_url": "https://example.com/PillowCast-v1.1.0-release.apk"
+                  "name": "PillowCast-release.apk",
+                  "browser_download_url": "https://example.com/PillowCast-release.apk"
+                },
+                {
+                  "name": "checksums.txt",
+                  "browser_download_url": "https://example.com/checksums.txt"
                 }
               ]
             }
@@ -56,6 +67,99 @@ class AppUpdateCheckerTest {
         assertEquals("v1.1.0", info!!.tagName)
         assertEquals("1.1.0", info.versionName)
         assertEquals("PillowCast v1.1.0", info.releaseName)
-        assertEquals("https://example.com/PillowCast-v1.1.0-release.apk", info.apkDownloadUrl)
+        assertEquals("https://example.com/PillowCast-release.apk", info.apkDownloadUrl)
+    }
+
+    @Test
+    fun `extractTagFromReleaseUrl parses tag and ignores non-tag redirect`() {
+        assertEquals(
+            "v1.1.0",
+            AppUpdateChecker.extractTagFromReleaseUrl(
+                "https://github.com/ZhangFengran/PillowCast/releases/tag/v1.1.0",
+            ),
+        )
+        assertEquals(
+            "v1.2.3",
+            AppUpdateChecker.extractTagFromReleaseUrl(
+                "https://github.com/ZhangFengran/PillowCast/releases/tag/v1.2.3?tab=notes",
+            ),
+        )
+        assertNull(
+            AppUpdateChecker.extractTagFromReleaseUrl(
+                "https://github.com/ZhangFengran/PillowCast/releases",
+            ),
+        )
+    }
+
+    @Test
+    fun `extractPreferredApkFromExpandedHtml prefers release apk`() {
+        val html = """
+            <ul>
+              <li><a href="/ZhangFengran/PillowCast/releases/download/v1.1.0/PillowCast-debug.apk">debug</a></li>
+              <li><a href="/ZhangFengran/PillowCast/releases/download/v1.1.0/PillowCast-release.apk">release</a></li>
+            </ul>
+        """.trimIndent()
+
+        assertEquals(
+            "https://github.com/ZhangFengran/PillowCast/releases/download/v1.1.0/PillowCast-release.apk",
+            AppUpdateChecker.extractPreferredApkFromExpandedHtml(html),
+        )
+    }
+
+    @Test
+    fun `falls back to GitHub web redirect when API returns HTTP 403 rate limit`() = runBlocking {
+        val mockClient = OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val req = chain.request()
+                val url = req.url.toString()
+                when {
+                    url.startsWith("https://api.github.com/") -> Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(403)
+                        .message("rate limit exceeded")
+                        .body("""{"message":"API rate limit exceeded"}""".toResponseBody("application/json".toMediaType()))
+                        .build()
+
+                    url.endsWith("/releases/latest") -> Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(302)
+                        .message("Found")
+                        .header("Location", "https://github.com/ZhangFengran/PillowCast/releases/tag/v1.1.0")
+                        .body("".toResponseBody("text/html".toMediaType()))
+                        .build()
+
+                    url.contains("/releases/expanded_assets/v1.1.0") -> Response.Builder()
+                        .request(req)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(200)
+                        .message("OK")
+                        .body(
+                            """<a href="/ZhangFengran/PillowCast/releases/download/v1.1.0/PillowCast-debug.apk">d</a>
+                               <a href="/ZhangFengran/PillowCast/releases/download/v1.1.0/PillowCast-release.apk">r</a>"""
+                                .toResponseBody("text/html".toMediaType()),
+                        )
+                        .build()
+
+                    else -> error("Unexpected URL: $url")
+                }
+            }
+            .build()
+
+        val checker = AppUpdateChecker(mockClient)
+        val result = checker.checkLatestRelease(currentVersion = "1.0.0")
+
+        assertTrue(result is UpdateCheckResult.UpdateAvailable)
+        val available = result as UpdateCheckResult.UpdateAvailable
+        assertEquals("v1.1.0", available.release.tagName)
+        assertEquals("1.1.0", available.release.versionName)
+        assertEquals(
+            "https://github.com/ZhangFengran/PillowCast/releases/download/v1.1.0/PillowCast-release.apk",
+            available.release.apkDownloadUrl,
+        )
+
+        val upToDate = checker.checkLatestRelease(currentVersion = "1.1.0")
+        assertTrue(upToDate is UpdateCheckResult.UpToDate)
     }
 }

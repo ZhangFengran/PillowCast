@@ -16,6 +16,7 @@ import android.media.audiofx.LoudnessEnhancer
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.common.ForwardingPlayer
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultLoadControl
@@ -116,7 +117,7 @@ class PillowCastPlaybackService : MediaSessionService() {
             )
         }
 
-        val sessionBuilder = MediaSession.Builder(this, player)
+        val sessionBuilder = MediaSession.Builder(this, SmoothFadePlayer(player, serviceScope))
         if (sessionActivityPendingIntent != null) {
             sessionBuilder.setSessionActivity(sessionActivityPendingIntent)
         }
@@ -157,10 +158,56 @@ class PillowCastPlaybackService : MediaSessionService() {
             loudnessEnhancer = null
         }
         mediaSession?.run {
+            (player as? SmoothFadePlayer)?.cancelFade()
             player.release()
             release()
             mediaSession = null
         }
         super.onDestroy()
+    }
+
+    @UnstableApi
+    private class SmoothFadePlayer(
+        wrapped: Player,
+        scope: CoroutineScope,
+    ) : ForwardingPlayer(wrapped) {
+
+        private val fader = PlaybackVolumeFader(
+            scope = scope,
+            getVolume = { super.getVolume() },
+            setVolume = { vol -> super.setVolume(vol) },
+            isPlaying = { super.isPlaying() },
+            doPause = { super.pause() },
+            doStop = { super.stop() },
+            doPlay = { super.play() },
+        )
+
+        fun cancelFade() {
+            fader.cancel()
+        }
+
+        override fun setVolume(volume: Float) {
+            fader.onExternalVolumeSet(volume)
+        }
+
+        override fun pause() {
+            fader.requestPause()
+        }
+
+        override fun stop() {
+            fader.requestStop()
+        }
+
+        override fun play() {
+            fader.requestPlay()
+        }
+
+        override fun setPlayWhenReady(playWhenReady: Boolean) {
+            if (playWhenReady) {
+                fader.requestPlay()
+            } else {
+                fader.requestPause()
+            }
+        }
     }
 }
